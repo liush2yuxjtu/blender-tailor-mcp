@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900mm" height="650mm" viewBox="0 0 900 650">
+  <g id="fs-part-front">
+    <path d="M 30 590 L 450 590 L 440 360 L 455 180 L 445 25 L 315 10 Q 240 55 165 10 L 35 25 L 25 180 L 40 360 Z" fill="none" stroke="#111" stroke-width="1"/>
+  </g>
+  <g id="fs-part-back">
+    <path d="M 480 590 L 900 590 L 890 360 L 905 180 L 895 25 L 765 10 Q 690 28 615 10 L 485 25 L 475 180 L 490 360 Z" fill="none" stroke="#111" stroke-width="1"/>
+  </g>
+</svg>
