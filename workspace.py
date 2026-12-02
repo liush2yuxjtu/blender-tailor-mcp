@@ -289,6 +289,63 @@ class WorkspaceStore:
         self.save(ws)
         return {"fabric_preset": ws["fabric_preset"], "fabric_overrides": ws["fabric_overrides"]}
 
+    def list_arrange_points(self, workspace_id):
+        """Return Style3D-style named anatomical arrangement points on the avatar."""
+        ws = self.load(workspace_id)
+        av = ws.get("avatar") or {}
+        sx = float(av.get("width_scale", 1.0))
+        sy = float(av.get("depth_scale", 1.0))
+        sz = float(av.get("height_scale", 1.0))
+        # Default z_origin: 0.0 for torso-only mannequin, or user-provided torso_base_z_m for full-body avatar
+        z0 = float(av.get("torso_base_z_m", 0.0))
+
+        points = {
+            "torso_front": {"location_m": [0.0, round(-0.132 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Centered front bodice panel"},
+            "torso_front_left": {"location_m": [round(-0.005 * sx, 4), round(-0.130 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Left front bodice panel (for split/V-neck/button fronts)"},
+            "torso_front_right": {"location_m": [round(0.005 * sx, 4), round(-0.130 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Right front bodice panel"},
+            "torso_back": {"location_m": [0.0, round(0.132 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Centered back bodice panel"},
+            "left_arm_sleeve": {"location_m": [round(-0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, 90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around left arm with underarm seam facing inward (+X)"},
+            "right_arm_sleeve": {"location_m": [round(0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, -90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around right arm with underarm seam facing inward (-X)"},
+            "neck_collar": {"location_m": [0.0, round(-0.072 * sy, 4), round(z0 + 0.67 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": {"radius_m": round(0.072 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around neck base"},
+        }
+        return {"workspace_id": workspace_id, "arrange_points": points}
+
+    def arrange_panel_to_point(self, workspace_id, panel_id, point_id, z_offset_m=0.0, y_offset_m=0.0, radius_override_m=None):
+        pts = self.list_arrange_points(workspace_id)["arrange_points"]
+        if point_id not in pts:
+            raise KeyError(f"Unknown arrange point '{point_id}'. Available: {list(pts.keys())}")
+        p = dict(pts[point_id])
+        loc = list(p["location_m"])
+        loc[1] = round(loc[1] + float(y_offset_m), 4)
+        loc[2] = round(loc[2] + float(z_offset_m), 4)
+        wrap = dict(p["wrap_cylinder"]) if p["wrap_cylinder"] else None
+        if wrap and radius_override_m is not None:
+            wrap["radius_m"] = round(float(radius_override_m), 4)
+        return self.arrange_panel(workspace_id, panel_id, location_m=loc, rotation_deg=p["rotation_deg"], wrap_cylinder=wrap)
+
+    def get_seam_lengths(self, workspace_id):
+        """Pre-check exact 2D rest seam edge lengths (mm) and gathering ratios before simulation."""
+        ws = self.load(workspace_id)
+
+        def edge_length_mm(panel, edge_name, u_range):
+            bb = panel["bbox"]
+            span = bb["width_mm"] if edge_name in ("top", "bottom") else bb["height_mm"]
+            return round(abs(float(u_range[1]) - float(u_range[0])) * span, 2)
+
+        out = {}
+        for sid, s in ws["seams"].items():
+            la = edge_length_mm(ws["panels"][s["panel_a"]], s["edge_a"], s["range_a"])
+            lb = edge_length_mm(ws["panels"][s["panel_b"]], s["edge_b"], s["range_b"])
+            ratio = round(la / max(lb, 0.1), 3)
+            out[sid] = {
+                "panel_a": s["panel_a"],
+                "edge_a_mm": la,
+                "panel_b": s["panel_b"],
+                "edge_b_mm": lb,
+                "gather_ratio_a_to_b": ratio,
+            }
+        return {"workspace_id": workspace_id, "seam_lengths": out}
+
     def record_run(self, workspace_id, run_summary):
         ws = self.load(workspace_id)
         ws["runs"].append(run_summary)

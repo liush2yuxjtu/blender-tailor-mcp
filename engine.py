@@ -90,6 +90,96 @@ FABRIC_PRESETS = {
         "pressure_limit_kpa": 5.0,
         "base_color": [0.14, 0.22, 0.36, 1.0],
     },
+    "stretch_velvet": {
+        "label": "Crushed Stretch Velvet (240 gsm)",
+        "youngs_modulus_n_per_m": 240.0,
+        "thickness_mm": 0.85,
+        "poisson": 0.34,
+        "mass_kg_m2": 0.24,
+        "tension_stiffness": 16.0,
+        "compression_stiffness": 14.0,
+        "shear_stiffness": 6.0,
+        "bending_stiffness": 0.35,
+        "strain_limit_pct": 22.0,
+        "stress_limit_kpa": 75.0,
+        "pressure_limit_kpa": 3.5,
+        "base_color": [0.64, 0.35, 0.045, 1.0],
+    },
+    "floral_lace": {
+        "label": "Nylon-Cotton Floral Lace (95 gsm)",
+        "youngs_modulus_n_per_m": 190.0,
+        "thickness_mm": 0.40,
+        "poisson": 0.30,
+        "mass_kg_m2": 0.095,
+        "tension_stiffness": 12.0,
+        "compression_stiffness": 10.0,
+        "shear_stiffness": 4.0,
+        "bending_stiffness": 0.18,
+        "strain_limit_pct": 14.0,
+        "stress_limit_kpa": 55.0,
+        "pressure_limit_kpa": 2.5,
+        "base_color": [0.82, 0.62, 0.22, 1.0],
+    },
+    "chiffon": {
+        "label": "Polyester Chiffon (55 gsm)",
+        "youngs_modulus_n_per_m": 320.0,
+        "thickness_mm": 0.16,
+        "poisson": 0.26,
+        "mass_kg_m2": 0.055,
+        "tension_stiffness": 18.0,
+        "compression_stiffness": 14.0,
+        "shear_stiffness": 4.0,
+        "bending_stiffness": 0.08,
+        "strain_limit_pct": 7.0,
+        "stress_limit_kpa": 95.0,
+        "pressure_limit_kpa": 2.5,
+        "base_color": [0.92, 0.88, 0.84, 1.0],
+    },
+    "sateen": {
+        "label": "Cotton-Poly Sateen (155 gsm)",
+        "youngs_modulus_n_per_m": 640.0,
+        "thickness_mm": 0.32,
+        "poisson": 0.27,
+        "mass_kg_m2": 0.155,
+        "tension_stiffness": 32.0,
+        "compression_stiffness": 28.0,
+        "shear_stiffness": 12.0,
+        "bending_stiffness": 0.65,
+        "strain_limit_pct": 6.5,
+        "stress_limit_kpa": 120.0,
+        "pressure_limit_kpa": 3.5,
+        "base_color": [0.76, 0.72, 0.66, 1.0],
+    },
+    "french_terry": {
+        "label": "Cotton French Terry (290 gsm)",
+        "youngs_modulus_n_per_m": 260.0,
+        "thickness_mm": 1.10,
+        "poisson": 0.33,
+        "mass_kg_m2": 0.29,
+        "tension_stiffness": 18.0,
+        "compression_stiffness": 18.0,
+        "shear_stiffness": 8.0,
+        "bending_stiffness": 0.90,
+        "strain_limit_pct": 20.0,
+        "stress_limit_kpa": 65.0,
+        "pressure_limit_kpa": 3.8,
+        "base_color": [0.42, 0.44, 0.48, 1.0],
+    },
+    "wool_melton": {
+        "label": "Boiled Wool Melton (460 gsm)",
+        "youngs_modulus_n_per_m": 1100.0,
+        "thickness_mm": 1.80,
+        "poisson": 0.24,
+        "mass_kg_m2": 0.46,
+        "tension_stiffness": 52.0,
+        "compression_stiffness": 50.0,
+        "shear_stiffness": 22.0,
+        "bending_stiffness": 6.0,
+        "strain_limit_pct": 4.5,
+        "stress_limit_kpa": 160.0,
+        "pressure_limit_kpa": 4.5,
+        "base_color": [0.22, 0.20, 0.19, 1.0],
+    },
 }
 
 
@@ -148,7 +238,96 @@ def create_silhouette_material(name, color_rgba):
     return mat
 
 
+def _load_external_avatar(mesh_path, avatar_spec):
+    """Import any .glb/.gltf/.obj/.fbx avatar mesh, normalize to meters, and attach Collision."""
+    ext = os.path.splitext(mesh_path)[1].lower()
+    before = set(bpy.data.objects)
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=mesh_path)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=mesh_path)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=mesh_path)
+    else:
+        raise ValueError(f"Unsupported avatar mesh format: {ext}")
+
+    imported_meshes = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    if not imported_meshes:
+        raise RuntimeError(f"No mesh geometry found in avatar file: {mesh_path}")
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in imported_meshes:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = imported_meshes[0]
+    if len(imported_meshes) > 1:
+        bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    obj.name = "Avatar"
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Measure raw bounds and auto-normalize units (mm -> m or cm -> m)
+    coords = np.array([[v.co.x, v.co.y, v.co.z] for v in obj.data.vertices], dtype=np.float64)
+    z_span = float(coords[:, 2].max() - coords[:, 2].min())
+    unit_scale = 1.0
+    if z_span > 10.0:
+        unit_scale = 0.001
+    elif z_span > 3.0:
+        unit_scale = 0.01
+
+    sx = float(avatar_spec.get("width_scale", 1.0)) * unit_scale
+    sy = float(avatar_spec.get("depth_scale", 1.0)) * unit_scale
+    sz = float(avatar_spec.get("height_scale", 1.0)) * unit_scale
+    obj.scale = (sx, sy, sz)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+
+    # Center X/Y and ground Z min to 0.0
+    coords = np.array([[v.co.x, v.co.y, v.co.z] for v in obj.data.vertices], dtype=np.float64)
+    cx = 0.5 * float(coords[:, 0].min() + coords[:, 0].max())
+    cy = 0.5 * float(coords[:, 1].min() + coords[:, 1].max())
+    z_min = float(coords[:, 2].min())
+    obj.location = (-cx, -cy, -z_min)
+    bpy.ops.object.transform_apply(location=True, rotation=False, scale=False)
+
+    coords = np.array([[v.co.x, v.co.y, v.co.z] for v in obj.data.vertices], dtype=np.float64)
+    h_m = float(coords[:, 2].max() - coords[:, 2].min())
+
+    for poly in obj.data.polygons:
+        poly.use_smooth = True
+    if not obj.data.materials:
+        obj.data.materials.append(create_principled_material("AvatarMat", (0.76, 0.72, 0.68, 1.0), roughness=0.55))
+
+    obj.modifiers.new(name="Collision", type="COLLISION")
+    obj.collision.thickness_outer = 0.006
+    obj.collision.thickness_inner = 0.01
+    obj.collision.cloth_friction = 12.0
+
+    # Derive standard human proportions from total height (full-body ~1.65m vs torso-only ~0.77m)
+    if h_m > 1.25:
+        landmarks = {
+            "hip_z": round(h_m * 0.52, 4),
+            "waist_z": round(h_m * 0.62, 4),
+            "chest_z": round(h_m * 0.73, 4),
+            "shoulder_z": round(h_m * 0.81, 4),
+            "neck_z": round(h_m * 0.85, 4),
+            "avatar_height_m": round(h_m, 4),
+        }
+    else:
+        landmarks = {
+            "hip_z": round(h_m * 0.13, 4),
+            "waist_z": round(h_m * 0.31, 4),
+            "chest_z": round(h_m * 0.65, 4),
+            "shoulder_z": round(h_m * 0.78, 4),
+            "neck_z": round(h_m * 0.90, 4),
+            "avatar_height_m": round(h_m, 4),
+        }
+    return obj, landmarks
+
+
 def create_avatar(avatar_spec):
+    mesh_path = avatar_spec.get("mesh_path")
+    if mesh_path and os.path.isfile(mesh_path):
+        return _load_external_avatar(mesh_path, avatar_spec)
+
     scale_x = float(avatar_spec.get("width_scale", 1.0))
     scale_y = float(avatar_spec.get("depth_scale", 1.0))
     scale_z = float(avatar_spec.get("height_scale", 1.0))
@@ -290,9 +469,9 @@ def _build_panel_mesh_in_bmesh(bm, panel_spec):
                 axis = wrap.get("axis", "z")
                 theta = x_local / R
                 if axis == "x":
-                    p3 = Vector((z_local - z_min, R * math.sin(theta), R * math.cos(theta) - R))
+                    p3 = Vector((z_local - z_min, R * math.sin(theta), R * math.cos(theta)))
                 else:
-                    p3 = Vector((R * math.sin(theta), R * math.cos(theta) - R, z_local - z_min))
+                    p3 = Vector((R * math.sin(theta), R * math.cos(theta), z_local - z_min))
             else:
                 p3 = Vector((x_local, 0.0, z_local - z_min))
 
@@ -836,21 +1015,34 @@ def main():
     t_ren_start = time.perf_counter()
     artifacts = {"garment_draped_obj": obj_path}
 
+    # Auto-frame camera on draped garment center so both torso & full-body avatars frame cleanly
+    g_center = (
+        0.5 * float(def_verts[:, 0].min() + def_verts[:, 0].max()),
+        0.5 * float(def_verts[:, 1].min() + def_verts[:, 1].max()),
+        0.5 * float(def_verts[:, 2].min() + def_verts[:, 2].max()),
+    )
+    g_span = max(
+        float(def_verts[:, 0].max() - def_verts[:, 0].min()),
+        float(def_verts[:, 2].max() - def_verts[:, 2].min()),
+        0.55,
+    )
+    cam_dist = max(1.25, g_span * 2.15)
+
     frozen_obj.data.materials.clear()
     frozen_obj.data.materials.append(studio_mat)
     for view_name, cam_pos in [
-        ("render_front", (0.0, -1.35, 0.41)),
-        ("render_34", (0.95, -1.05, 0.48)),
-        ("render_back", (0.0, 1.35, 0.41)),
+        ("render_front", (g_center[0], g_center[1] - cam_dist, g_center[2] + 0.03)),
+        ("render_34", (g_center[0] + cam_dist * 0.68, g_center[1] - cam_dist * 0.78, g_center[2] + 0.09)),
+        ("render_back", (g_center[0], g_center[1] + cam_dist, g_center[2] + 0.03)),
     ]:
-        aim_camera(cam, cam_pos)
+        aim_camera(cam, cam_pos, target=g_center)
         out_p = os.path.join(args.out, f"{view_name}.png")
         scene.render.filepath = out_p
         bpy.ops.render.render(write_still=True)
         artifacts[view_name] = out_p
 
     scene.cycles.samples = 4
-    aim_camera(cam, (0.0, -1.35, 0.41))
+    aim_camera(cam, (g_center[0], g_center[1] - cam_dist, g_center[2] + 0.03), target=g_center)
     for map_key, mat in [
         ("map_strain", mat_strain),
         ("map_stress", mat_stress),

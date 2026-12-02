@@ -29,8 +29,12 @@ from workspace import WorkspaceStore
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.3.0",
+    "version": "0.4.0",
 }
+FABRIC_ENUM = [
+    "cotton_jersey", "woven_cotton", "silk_charmeuse", "denim",
+    "stretch_velvet", "floral_lace", "chiffon", "sateen", "french_terry", "wool_melton",
+]
 PROTOCOL_VERSION = "2025-03-26"
 
 ENGINE_PATH = os.path.join(BASE_DIR, "engine.py")
@@ -61,8 +65,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "name": {"type": "string", "default": "garment"},
-                "avatar": {"type": "object", "description": "{width_scale, depth_scale, height_scale}"},
-                "fabric_preset": {"type": "string", "enum": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"], "default": "cotton_jersey"},
+                "avatar": {"type": "object", "description": "{mesh_path?: '/abs/path/avatar.glb|.obj|.fbx', include_arms?: bool, torso_base_z_m?: float, width_scale, depth_scale, height_scale}"},
+                "fabric_preset": {"type": "string", "enum": FABRIC_ENUM, "default": "cotton_jersey"},
                 "fabric_overrides": {"type": "object"},
             },
         },
@@ -191,13 +195,47 @@ TOOLS = [
         },
     },
     {
+        "name": "list_arrange_points",
+        "description": "List named anatomical 3D arrangement points on the avatar (torso_front, torso_back, left_arm_sleeve, right_arm_sleeve, neck_collar) with wrap radii and inward seam orientations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}},
+            "required": ["workspace_id"],
+        },
+    },
+    {
+        "name": "arrange_panel_to_point",
+        "description": "Snap a panel to a named anatomical arrangement point (e.g. left_arm_sleeve) with automatic inward-facing seam orientation and cylindrical wrap.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "panel_id": {"type": "string"},
+                "point_id": {"type": "string"},
+                "z_offset_m": {"type": "number", "default": 0.0},
+                "y_offset_m": {"type": "number", "default": 0.0},
+                "radius_override_m": {"type": "number"},
+            },
+            "required": ["workspace_id", "panel_id", "point_id"],
+        },
+    },
+    {
+        "name": "get_seam_lengths",
+        "description": "Pre-check exact 2D rest seam edge lengths (mm) and gathering/ease ratios for every seam in a workspace before simulation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}},
+            "required": ["workspace_id"],
+        },
+    },
+    {
         "name": "set_fabric",
         "description": "Change fabric preset or tune physical parameters (Young's modulus, thickness, mass, bending stiffness, pass/fail limits).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace_id": {"type": "string"},
-                "fabric_preset": {"type": "string", "enum": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"]},
+                "fabric_preset": {"type": "string", "enum": FABRIC_ENUM},
                 "fabric_overrides": {"type": "object"},
             },
             "required": ["workspace_id"],
@@ -353,8 +391,9 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 data = {
                     "server": SERVER_INFO,
                     "blender_version": get_blender_version(blender_bin),
-                    "workflow": "create_workspace -> add_panel/import_pattern_panels -> arrange_panel -> add_seam -> simulate_and_verify -> edit_panel/arrange_panel -> simulate_and_verify",
-                    "fabric_presets": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"],
+                    "workflow": "create_workspace -> add_panel/import_pattern_panels -> list_arrange_points -> arrange_panel_to_point -> add_seam -> get_seam_lengths -> simulate_and_verify -> edit_panel/arrange_panel -> simulate_and_verify",
+                    "avatar_formats": ["procedural", "glb", "gltf", "obj", "fbx"],
+                    "fabric_presets": FABRIC_ENUM,
                     "tools": [t["name"] for t in TOOLS],
                 }
             elif name == "import_pattern_preview":
@@ -435,6 +474,19 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 )
             elif name == "remove_seam":
                 data = store.remove_seam(a["workspace_id"], a["seam_id"])
+            elif name == "list_arrange_points":
+                data = store.list_arrange_points(a["workspace_id"])
+            elif name == "arrange_panel_to_point":
+                data = store.arrange_panel_to_point(
+                    workspace_id=a["workspace_id"],
+                    panel_id=a["panel_id"],
+                    point_id=a["point_id"],
+                    z_offset_m=a.get("z_offset_m", 0.0),
+                    y_offset_m=a.get("y_offset_m", 0.0),
+                    radius_override_m=a.get("radius_override_m"),
+                )
+            elif name == "get_seam_lengths":
+                data = store.get_seam_lengths(a["workspace_id"])
             elif name == "set_fabric":
                 data = store.set_fabric(
                     workspace_id=a["workspace_id"],
