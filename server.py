@@ -23,13 +23,14 @@ from urllib.parse import urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
+from blame import diagnose_5way_blame
 from pattern_io import load_pattern_file
 from workspace import WorkspaceStore
 
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.5.0",
+    "version": "0.6.0",
 }
 FABRIC_ENUM = [
     "cotton_jersey", "woven_cotton", "silk_charmeuse", "denim",
@@ -291,6 +292,22 @@ TOOLS = [
             "required": ["workspace_id", "design_image_path"],
         },
     },
+    {
+        "name": "diagnose_and_blame",
+        "description": (
+            "Run deterministic 5-way root-cause blame attribution across [specs, pattern, seaming, arrangement, fabric] "
+            "using a workspace's 4-pillar verification report, seam lengths, and optional design comparison. "
+            "Returns primary_blame, ranked findings, disambiguation rationale, and exact MCP tool calls to fix the root cause."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "run_id": {"type": "string", "description": "Optional run_id; defaults to latest run in the workspace."},
+            },
+            "required": ["workspace_id"],
+        },
+    },
 ]
 
 
@@ -524,6 +541,21 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 data = run_simulate_and_verify(store, a, blender_bin, base_url=base_url)
             elif name == "compare_with_design_image":
                 data = run_compare_with_design_image(store, a, blender_bin, base_url=base_url)
+            elif name == "diagnose_and_blame":
+                ws_id = os.path.basename(str(a["workspace_id"]))
+                ws = store.load(ws_id)
+                run_id = a.get("run_id") or (ws["runs"][-1]["run_id"] if ws["runs"] else None)
+                if not run_id:
+                    raise ValueError("No simulation runs found in workspace. Call simulate_and_verify first.")
+                run_dir = os.path.join(store.work_dir, ws_id, os.path.basename(run_id))
+                with open(os.path.join(run_dir, "report.json"), "r", encoding="utf-8") as f:
+                    rep = json.load(f)
+                cmp_path = os.path.join(run_dir, "design_comparison.json")
+                cmp_data = json.load(open(cmp_path, "r", encoding="utf-8")) if os.path.isfile(cmp_path) else None
+                seam_lens = store.get_seam_lengths(ws_id)["seam_lengths"]
+                data = diagnose_5way_blame(ws, rep, seam_lengths=seam_lens, design_comparison=cmp_data)
+                data["workspace_id"] = ws_id
+                data["run_id"] = run_id
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
 
