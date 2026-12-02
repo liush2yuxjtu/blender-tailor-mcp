@@ -1,0 +1,296 @@
+"""Stateful 3D Garment Workbench state manager for blender-tailor-mcp.
+
+Allows any AI agent to iteratively Build, Edit, Arrange, Seam, and Verify
+multi-panel 2D-to-3D garments without hardcoded sewing scripts.
+"""
+
+import json
+import math
+import os
+import time
+import uuid
+
+from pattern_io import load_pattern_file
+
+
+def _default_tunic_points(half_w_top=210.0, half_w_waist=200.0, half_w_hem=215.0, height=590.0):
+    """Return a clean clockwise 2D polygon in mm (X centered at 0, Y in [0, height])."""
+    return [
+        [-half_w_hem, 0.0],
+        [half_w_hem, 0.0],
+        [half_w_waist, height * 0.35],
+        [half_w_top, height],
+        [-half_w_top, height],
+        [-half_w_waist, height * 0.35],
+    ]
+
+
+def compute_panel_bbox(points_mm):
+    xs = [float(p[0]) for p in points_mm]
+    ys = [float(p[1]) for p in points_mm]
+    return {
+        "min_x": round(min(xs), 2),
+        "max_x": round(max(xs), 2),
+        "min_y": round(min(ys), 2),
+        "max_y": round(max(ys), 2),
+        "width_mm": round(max(xs) - min(xs), 2),
+        "height_mm": round(max(ys) - min(ys), 2),
+    }
+
+
+class WorkspaceStore:
+    def __init__(self, work_dir):
+        self.work_dir = os.path.abspath(work_dir)
+        os.makedirs(self.work_dir, exist_ok=True)
+
+    def _ws_dir(self, workspace_id):
+        return os.path.join(self.work_dir, os.path.basename(workspace_id))
+
+    def _ws_file(self, workspace_id):
+        return os.path.join(self._ws_dir(workspace_id), "workspace.json")
+
+    def create(self, name="untitled", avatar=None, fabric_preset="cotton_jersey", fabric_overrides=None):
+        ws_id = f"ws_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        ws_dir = self._ws_dir(ws_id)
+        os.makedirs(ws_dir, exist_ok=True)
+        ws = {
+            "workspace_id": ws_id,
+            "name": name,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "avatar": avatar or {"width_scale": 1.0, "depth_scale": 1.0, "height_scale": 1.0},
+            "fabric_preset": fabric_preset,
+            "fabric_overrides": fabric_overrides or {},
+            "panels": {},
+            "seams": {},
+            "runs": [],
+        }
+        self.save(ws)
+        return ws
+
+    def load(self, workspace_id):
+        path = self._ws_file(workspace_id)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Workspace not found: {workspace_id}")
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def save(self, ws):
+        path = self._ws_file(ws["workspace_id"])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(ws, f, indent=2)
+        return ws
+
+    def add_panel(
+        self,
+        workspace_id,
+        panel_id,
+        points_mm=None,
+        preset_shape=None,
+        grid_x=22,
+        grid_z=26,
+        flip_normal=False,
+        arrangement=None,
+        color=None,
+    ):
+        ws = self.load(workspace_id)
+        if points_mm is None:
+            if preset_shape == "sleeve":
+                points_mm = [[-130.0, 0.0], [130.0, 0.0], [165.0, 420.0], [-165.0, 420.0]]
+            elif preset_shape == "collar":
+                points_mm = [[-190.0, 0.0], [190.0, 0.0], [190.0, 45.0], [-190.0, 45.0]]
+            else:
+                points_mm = _default_tunic_points()
+
+        pts = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in points_mm]
+        if len(pts) < 3:
+            raise ValueError("Panel must have at least 3 2D points in mm")
+
+        arr = arrangement or {
+            "location_m": [0.0, -0.145, 0.08],
+            "rotation_deg": [0.0, 0.0, 0.0],
+            "wrap_cylinder": None,
+        }
+        panel = {
+            "panel_id": panel_id,
+            "points_mm": pts,
+            "bbox": compute_panel_bbox(pts),
+            "grid_x": int(grid_x),
+            "grid_z": int(grid_z),
+            "flip_normal": bool(flip_normal),
+            "arrangement": arr,
+            "color": color,
+        }
+        ws["panels"][panel_id] = panel
+        self.save(ws)
+        return panel
+
+    def import_pattern_panels(self, workspace_id, pattern_file, z_top_m=0.67, y_offset_m=0.145):
+        ws = self.load(workspace_id)
+        parsed = load_pattern_file(pattern_file)
+        added = []
+        for idx, p in enumerate(parsed):
+            pid = p["name"]
+            if pid in ws["panels"]:
+                pid = f"{pid}_{idx}"
+            side = p.get("side", "front" if idx % 2 == 0 else "back")
+            y_val = -abs(y_offset_m) if side == "front" else abs(y_offset_m)
+            z_base = round(z_top_m - (p["height_mm"] / 1000.0), 4)
+            panel = self.add_panel(
+                workspace_id=workspace_id,
+                panel_id=pid,
+                points_mm=p["points_mm"],
+                flip_normal=(side == "back"),
+                arrangement={
+                    "location_m": [0.0, y_val, z_base],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "wrap_cylinder": None,
+                },
+            )
+            added.append({"panel_id": pid, "side": side, "bbox": panel["bbox"]})
+        return {"workspace_id": workspace_id, "imported_count": len(added), "panels": added}
+
+    def edit_panel(
+        self,
+        workspace_id,
+        panel_id,
+        scale_x=None,
+        scale_y=None,
+        ease_x_mm=None,
+        ease_y_mm=None,
+        replace_points_mm=None,
+        grid_x=None,
+        grid_z=None,
+        flip_normal=None,
+        color=None,
+    ):
+        ws = self.load(workspace_id)
+        if panel_id not in ws["panels"]:
+            raise KeyError(f"Panel not found: {panel_id}")
+        panel = ws["panels"][panel_id]
+
+        pts = replace_points_mm if replace_points_mm is not None else panel["points_mm"]
+        xs = [float(p[0]) for p in pts]
+        ys = [float(p[1]) for p in pts]
+        cx = 0.5 * (min(xs) + max(xs))
+        cy = 0.5 * (min(ys) + max(ys))
+        w = max(max(xs) - min(xs), 1.0)
+        h = max(max(ys) - min(ys), 1.0)
+
+        sx = float(scale_x) if scale_x is not None else 1.0
+        sy = float(scale_y) if scale_y is not None else 1.0
+        if ease_x_mm is not None:
+            sx *= (w + float(ease_x_mm)) / w
+        if ease_y_mm is not None:
+            sy *= (h + float(ease_y_mm)) / h
+
+        new_pts = []
+        for x, y in pts:
+            nx = cx + (float(x) - cx) * sx
+            ny = (float(y) - min(ys)) * sy
+            new_pts.append([round(nx, 3), round(ny, 3)])
+
+        panel["points_mm"] = new_pts
+        panel["bbox"] = compute_panel_bbox(new_pts)
+        if grid_x is not None:
+            panel["grid_x"] = int(grid_x)
+        if grid_z is not None:
+            panel["grid_z"] = int(grid_z)
+        if flip_normal is not None:
+            panel["flip_normal"] = bool(flip_normal)
+        if color is not None:
+            panel["color"] = color
+
+        self.save(ws)
+        return panel
+
+    def remove_panel(self, workspace_id, panel_id):
+        ws = self.load(workspace_id)
+        if panel_id not in ws["panels"]:
+            raise KeyError(f"Panel not found: {panel_id}")
+        del ws["panels"][panel_id]
+        removed_seams = [
+            sid for sid, s in ws["seams"].items()
+            if s["panel_a"] == panel_id or s["panel_b"] == panel_id
+        ]
+        for sid in removed_seams:
+            del ws["seams"][sid]
+        self.save(ws)
+        return {"removed_panel": panel_id, "removed_seams": removed_seams}
+
+    def arrange_panel(self, workspace_id, panel_id, location_m=None, rotation_deg=None, wrap_cylinder=None):
+        ws = self.load(workspace_id)
+        if panel_id not in ws["panels"]:
+            raise KeyError(f"Panel not found: {panel_id}")
+        arr = ws["panels"][panel_id]["arrangement"]
+        if location_m is not None:
+            arr["location_m"] = [round(float(v), 4) for v in location_m]
+        if rotation_deg is not None:
+            arr["rotation_deg"] = [round(float(v), 2) for v in rotation_deg]
+        if wrap_cylinder is not None:
+            arr["wrap_cylinder"] = wrap_cylinder
+        self.save(ws)
+        return {"panel_id": panel_id, "arrangement": arr}
+
+    def add_seam(
+        self,
+        workspace_id,
+        seam_id,
+        panel_a,
+        edge_a,
+        panel_b,
+        edge_b,
+        range_a=None,
+        range_b=None,
+        reverse=False,
+        samples=14,
+        sewing_force_max=14.0,
+    ):
+        ws = self.load(workspace_id)
+        for pid in (panel_a, panel_b):
+            if pid not in ws["panels"]:
+                raise KeyError(f"Panel not found: {pid}")
+        for edge in (edge_a, edge_b):
+            if edge not in ("top", "bottom", "left", "right"):
+                raise ValueError(f"Unsupported edge '{edge}' (use top, bottom, left, right)")
+
+        ra = [float(range_a[0]), float(range_a[1])] if range_a else [0.0, 1.0]
+        rb = [float(range_b[0]), float(range_b[1])] if range_b else [0.0, 1.0]
+        seam = {
+            "seam_id": seam_id,
+            "panel_a": panel_a,
+            "edge_a": edge_a,
+            "range_a": ra,
+            "panel_b": panel_b,
+            "edge_b": edge_b,
+            "range_b": rb,
+            "reverse": bool(reverse),
+            "samples": max(2, int(samples)),
+            "sewing_force_max": float(sewing_force_max),
+        }
+        ws["seams"][seam_id] = seam
+        self.save(ws)
+        return seam
+
+    def remove_seam(self, workspace_id, seam_id):
+        ws = self.load(workspace_id)
+        if seam_id not in ws["seams"]:
+            raise KeyError(f"Seam not found: {seam_id}")
+        del ws["seams"][seam_id]
+        self.save(ws)
+        return {"removed_seam": seam_id}
+
+    def set_fabric(self, workspace_id, fabric_preset=None, fabric_overrides=None):
+        ws = self.load(workspace_id)
+        if fabric_preset is not None:
+            ws["fabric_preset"] = fabric_preset
+        if fabric_overrides is not None:
+            ws["fabric_overrides"].update(fabric_overrides)
+        self.save(ws)
+        return {"fabric_preset": ws["fabric_preset"], "fabric_overrides": ws["fabric_overrides"]}
+
+    def record_run(self, workspace_id, run_summary):
+        ws = self.load(workspace_id)
+        ws["runs"].append(run_summary)
+        self.save(ws)
+        return ws

@@ -1,19 +1,15 @@
-"""Headless Blender 4-Pillar Garment Physics & Verification Engine.
-
-Invoked by blender-tailor-mcp server:
-    blender --background --python-exit-code 1 --python engine.py -- --job job.json --out /path/to/out
+"""Headless Blender 4-Pillar Garment Physics & Verification Engine (v0.3.0).
 
 Supports:
-  - Built-in parametric styles (tunic, fitted_top, a_line_tunic)
-  - FreeSewing-compatible SVG / ASCII DXF 2D pattern files (`pattern_file`)
-  - Explicit 2D polygon panels (`panels`)
+  1. Agent-driven stateful workbench (`workspace` dict with arbitrary multi-panel 2D polygons,
+     3D location/rotation/cylindrical-wrap arrangements, and explicit agent-authored seams)
+  2. Direct legacy single-shot mode (`pattern` / `pattern_file` / `panels`)
 
 Computes all 4 verification pillars directly from 3D rest-vs-deformed geometry:
   1. Physics Limitation: Strain Map (%), Stress Map (kPa), Fit Pressure Map (kPa)
-  2. Fitness Limitation: Seam closure gaps (mm), arrangement symmetry, anatomical ease & penetrations
+  2. Fitness Limitation: Per-seam closure gaps (mm), arrangement symmetry, anatomical ease & penetrations
   3. Design Limitation: Multi-view studio renders, silhouette mask, proportion metrics
-  4. Wrinkle Verification via Surface Tension: Principal membrane tension tensor (T1, T2) +
-     Steigmann-Pipkin tension-field wrinkling + discrete dihedral curvature (shadow-independent)
+  4. Wrinkle Verification via Surface Tension: Steigmann-Pipkin tension-field (T1, T2) + discrete curvature
 """
 
 import argparse
@@ -26,7 +22,7 @@ import time
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Euler, Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -213,13 +209,16 @@ def create_avatar(avatar_spec):
     return obj, landmarks
 
 
-def _build_panel_grid_from_polygon(bm, pts_mm, y_val, z_base, nx=20, nz=24, flip_normal=False):
-    """Rasterize a 2D garment panel polygon (in mm) into a clean simulation quad grid."""
-    pts = np.asarray(pts_mm, dtype=np.float64) / 1000.0  # meters: col0=x, col1=z_local
-    z_min, z_max = float(pts[:, 1].min()), float(pts[:, 1].max())
-    height = max(z_max - z_min, 0.05)
+def _build_panel_mesh_in_bmesh(bm, panel_spec):
+    """Build one 2D panel grid, record flat rest coords, and apply 3D arrangement transform."""
+    pts = np.asarray(panel_spec["points_mm"], dtype=np.float64) / 1000.0
+    nx = int(panel_spec.get("grid_x", 22))
+    nz = int(panel_spec.get("grid_z", 26))
+    flip_normal = bool(panel_spec.get("flip_normal", False))
 
-    # For each horizontal slice tz, intersect polygon edges to get [x_left, x_right]
+    z_min, z_max = float(pts[:, 1].min()), float(pts[:, 1].max())
+    height = max(z_max - z_min, 0.02)
+
     def x_span_at(z_target):
         xs = []
         n = len(pts)
@@ -235,7 +234,15 @@ def _build_panel_grid_from_polygon(bm, pts_mm, y_val, z_base, nx=20, nz=24, flip
             return min(xs), max(xs)
         return float(pts[:, 0].min()), float(pts[:, 0].max())
 
+    arr = panel_spec.get("arrangement") or {}
+    loc = Vector(arr.get("location_m", [0.0, -0.145, 0.08]))
+    rot_deg = arr.get("rotation_deg", [0.0, 0.0, 0.0])
+    rot_mat = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ").to_matrix().to_4x4()
+    wrap = arr.get("wrap_cylinder")
+
     grid = []
+    rest_local = []
+
     for iz in range(nz + 1):
         tz = iz / nz
         z_local = z_min + tz * height
@@ -243,9 +250,26 @@ def _build_panel_grid_from_polygon(bm, pts_mm, y_val, z_base, nx=20, nz=24, flip
         row = []
         for ix in range(nx + 1):
             tx = ix / nx
-            x = x_l + tx * (x_r - x_l)
-            v = bm.verts.new((x, y_val, z_base + (z_local - z_min)))
+            x_local = x_l + tx * (x_r - x_l)
+            # True flat 2D rest coordinates (stored in XZ plane)
+            rest_pt = np.array([x_local, 0.0, z_local - z_min], dtype=np.float64)
+
+            # 3D initial arranged coordinate
+            if wrap and float(wrap.get("radius_m", 0.0)) > 0.01:
+                R = float(wrap["radius_m"])
+                axis = wrap.get("axis", "z")
+                theta = x_local / R
+                if axis == "x":
+                    p3 = Vector((z_local - z_min, R * math.sin(theta), R * math.cos(theta) - R))
+                else:
+                    p3 = Vector((R * math.sin(theta), R * math.cos(theta) - R, z_local - z_min))
+            else:
+                p3 = Vector((x_local, 0.0, z_local - z_min))
+
+            p_world = (rot_mat @ p3) + loc
+            v = bm.verts.new((p_world.x, p_world.y, p_world.z))
             row.append(v)
+            rest_local.append(rest_pt)
         grid.append(row)
 
     for iz in range(nz):
@@ -255,123 +279,79 @@ def _build_panel_grid_from_polygon(bm, pts_mm, y_val, z_base, nx=20, nz=24, flip
                 bm.faces.new((v0, v3, v2, v1))
             else:
                 bm.faces.new((v0, v1, v2, v3))
-    return grid, z_base, z_base + height
+
+    return grid, rest_local
 
 
-def create_garment_from_pattern(pattern_spec, fabric, pattern_file=None, panels_json=None):
-    """Build 2D front & back panels from SVG/DXF, JSON polygons, or parametric style."""
-    nx = int(pattern_spec.get("grid_x", 24))
-    nz = int(pattern_spec.get("grid_z", 28))
-    y_offset = float(pattern_spec.get("panel_offset_y_m", 0.145))
-    neck_half_w = float(pattern_spec.get("neck_half_width_m", 0.075))
-    armhole_z = float(pattern_spec.get("armhole_z_m", 0.44))
-
-    bm = bmesh.new()
-    imported_meta = None
-
-    panels = None
-    if pattern_file:
-        panels = load_pattern_file(pattern_file)
-        imported_meta = {"source": os.path.basename(pattern_file), "panel_count": len(panels)}
-    elif panels_json:
-        panels = panels_json
-        imported_meta = {"source": "inline_json", "panel_count": len(panels)}
-
-    if panels and len(panels) >= 2:
-        front_p = next((p for p in panels if p.get("side") == "front"), panels[0])
-        back_p = next((p for p in panels if p.get("side") == "back" and p is not front_p), panels[1])
-        z_top_target = float(pattern_spec.get("z_top_m", 0.67))
-        f_h = max(p[1] for p in front_p["points_mm"]) / 1000.0
-        b_h = max(p[1] for p in back_p["points_mm"]) / 1000.0
-        z_bot = z_top_target - max(f_h, b_h)
-        front, z_bot_f, z_top_f = _build_panel_grid_from_polygon(
-            bm, front_p["points_mm"], -y_offset, z_bot, nx=nx, nz=nz, flip_normal=False
-        )
-        back, _, _ = _build_panel_grid_from_polygon(
-            bm, back_p["points_mm"], y_offset, z_bot, nx=nx, nz=nz, flip_normal=True
-        )
-        z_top = z_top_f
+def _edge_vertices(grid, edge_name, u0, u1):
+    """Return ordered list of bmesh vertices along a panel boundary edge within normalized [u0, u1]."""
+    nz = len(grid) - 1
+    nx = len(grid[0]) - 1
+    if edge_name == "top":
+        full = [grid[nz][ix] for ix in range(nx + 1)]
+    elif edge_name == "bottom":
+        full = [grid[0][ix] for ix in range(nx + 1)]
+    elif edge_name == "left":
+        full = [grid[iz][0] for iz in range(nz + 1)]
+    elif edge_name == "right":
+        full = [grid[iz][nx] for iz in range(nz + 1)]
     else:
-        style = pattern_spec.get("style", "tunic")
-        if style == "fitted_top":
-            half_w_top = float(pattern_spec.get("half_width_m", 0.185))
-            half_w_waist = float(pattern_spec.get("waist_half_width_m", 0.155))
-            half_w_hem = float(pattern_spec.get("hem_half_width_m", 0.180))
-            z_bot = float(pattern_spec.get("z_bottom_m", 0.14))
-            z_top = float(pattern_spec.get("z_top_m", 0.68))
-        elif style == "a_line_tunic":
-            half_w_top = float(pattern_spec.get("half_width_m", 0.205))
-            half_w_waist = float(pattern_spec.get("waist_half_width_m", 0.215))
-            half_w_hem = float(pattern_spec.get("hem_half_width_m", 0.265))
-            z_bot = float(pattern_spec.get("z_bottom_m", 0.04))
-            z_top = float(pattern_spec.get("z_top_m", 0.68))
-        else:
-            half_w_top = float(pattern_spec.get("half_width_m", 0.21))
-            half_w_waist = float(pattern_spec.get("waist_half_width_m", 0.20))
-            half_w_hem = float(pattern_spec.get("hem_half_width_m", 0.215))
-            z_bot = float(pattern_spec.get("z_bottom_m", 0.08))
-            z_top = float(pattern_spec.get("z_top_m", 0.67))
+        raise ValueError(f"Unknown edge: {edge_name}")
 
-        front_scoop = float(pattern_spec.get("front_neck_scoop_m", 0.032))
+    n = len(full) - 1
+    i0 = max(0, min(n, int(round(u0 * n))))
+    i1 = max(0, min(n, int(round(u1 * n))))
+    if i0 <= i1:
+        return full[i0 : i1 + 1]
+    return list(reversed(full[i1 : i0 + 1]))
 
-        def half_width_at(tz):
-            if tz < 0.35:
-                u = tz / 0.35
-                return half_w_hem * (1.0 - u) + half_w_waist * u
-            u = (tz - 0.35) / 0.65
-            return half_w_waist * (1.0 - u) + half_w_top * u
 
-        def make_panel(y_val, flip_normal=False):
-            grid = []
-            for iz in range(nz + 1):
-                row = []
-                tz = iz / nz
-                z = z_bot + tz * (z_top - z_bot)
-                hw = half_width_at(tz)
-                for ix in range(nx + 1):
-                    tx = ix / nx
-                    x = -hw + tx * (2.0 * hw)
-                    z_local = z
-                    if y_val < 0 and iz == nz and abs(x) < neck_half_w:
-                        z_local -= front_scoop * math.cos(0.5 * math.pi * abs(x) / neck_half_w)
-                    v = bm.verts.new((x, y_val, z_local))
-                    row.append(v)
-                grid.append(row)
-            for iz in range(nz):
-                for ix in range(nx):
-                    v0, v1, v2, v3 = grid[iz][ix], grid[iz][ix + 1], grid[iz + 1][ix + 1], grid[iz + 1][ix]
-                    if flip_normal:
-                        bm.faces.new((v0, v3, v2, v1))
-                    else:
-                        bm.faces.new((v0, v1, v2, v3))
-            return grid
+def build_garment_from_workspace(ws, fabric):
+    """Compile any multi-panel stateful workspace (panels + arrangements + agent seams) into Blender."""
+    bm = bmesh.new()
+    panel_grids = {}
+    rest_coords_all = []
+    panel_color = None
 
-        front = make_panel(-y_offset, flip_normal=False)
-        back = make_panel(y_offset, flip_normal=True)
+    for pid, pspec in ws["panels"].items():
+        grid, rest_local = _build_panel_mesh_in_bmesh(bm, pspec)
+        panel_grids[pid] = grid
+        rest_coords_all.extend(rest_local)
+        if pspec.get("color") and panel_color is None:
+            panel_color = tuple(pspec["color"])
 
     bm.verts.index_update()
     bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
 
-    seam_groups = {"shoulder_left": [], "shoulder_right": [], "side_left": [], "side_right": []}
+    seam_groups = {}
+    max_sewing_force = 12.0
+    existing_pairs = set()
 
-    for ix in range(nx + 1):
-        x = front[nz][ix].co.x
-        if abs(x) >= neck_half_w:
-            bm.edges.new((front[nz][ix], back[nz][ix]))
-            key = "shoulder_left" if x < 0 else "shoulder_right"
-            seam_groups[key].append((front[nz][ix].index, back[nz][ix].index))
+    for sid, s in ws["seams"].items():
+        va_list = _edge_vertices(panel_grids[s["panel_a"]], s["edge_a"], s["range_a"][0], s["range_a"][1])
+        vb_list = _edge_vertices(panel_grids[s["panel_b"]], s["edge_b"], s["range_b"][0], s["range_b"][1])
+        if s.get("reverse"):
+            vb_list = list(reversed(vb_list))
 
-    for iz in range(nz + 1):
-        z = front[iz][0].co.z
-        if z <= armhole_z:
-            bm.edges.new((front[iz][0], back[iz][0]))
-            seam_groups["side_left"].append((front[iz][0].index, back[iz][0].index))
-            bm.edges.new((front[iz][nx], back[iz][nx]))
-            seam_groups["side_right"].append((front[iz][nx].index, back[iz][nx].index))
+        count = max(2, min(int(s.get("samples", 14)), max(len(va_list), len(vb_list))))
+        pairs = []
+        for k in range(count):
+            t = k / max(count - 1, 1)
+            va = va_list[int(round(t * (len(va_list) - 1)))]
+            vb = vb_list[int(round(t * (len(vb_list) - 1)))]
+            if va.index == vb.index:
+                continue
+            key = (min(va.index, vb.index), max(va.index, vb.index))
+            if key not in existing_pairs:
+                existing_pairs.add(key)
+                bm.edges.new((va, vb))
+            pairs.append((va.index, vb.index))
+        seam_groups[sid] = pairs
+        max_sewing_force = max(max_sewing_force, float(s.get("sewing_force_max", 14.0)))
 
-    rest_verts = np.array([[v.co.x, v.co.y, v.co.z] for v in bm.verts], dtype=np.float64)
+    rest_verts = np.array(rest_coords_all, dtype=np.float64)
     tris = []
     for f in bm.faces:
         vs = [v.index for v in f.verts]
@@ -391,19 +371,19 @@ def create_garment_from_pattern(pattern_spec, fabric, pattern_file=None, panels_
     for poly in obj.data.polygons:
         poly.use_smooth = True
 
-    base_color = tuple(pattern_spec.get("color", fabric["base_color"]))
+    base_color = panel_color or tuple(fabric["base_color"])
     obj.data.materials.append(create_principled_material("GarmentStudioMat", base_color, roughness=0.80))
 
     cloth_mod = obj.modifiers.new(name="Cloth", type="CLOTH")
     cs = cloth_mod.settings
-    cs.quality = int(pattern_spec.get("sim_quality", 6))
+    cs.quality = 6
     cs.mass = float(fabric["mass_kg_m2"])
     cs.tension_stiffness = float(fabric["tension_stiffness"])
     cs.compression_stiffness = float(fabric["compression_stiffness"])
     cs.shear_stiffness = float(fabric["shear_stiffness"])
     cs.bending_stiffness = float(fabric["bending_stiffness"])
     cs.use_sewing_springs = True
-    cs.sewing_force_max = float(pattern_spec.get("sewing_force_max", 12.0))
+    cs.sewing_force_max = max_sewing_force
 
     col = cloth_mod.collision_settings
     col.use_collision = True
@@ -411,7 +391,7 @@ def create_garment_from_pattern(pattern_spec, fabric, pattern_file=None, panels_
     col.use_self_collision = True
     col.self_distance_min = 0.005
 
-    return obj, rest_verts, tris, seam_groups, imported_meta
+    return obj, rest_verts, tris, seam_groups
 
 
 def color_ramp_jet_like(val_01):
@@ -664,6 +644,33 @@ def evaluate_design_proportions(def_verts, landmarks):
     }
 
 
+def build_optimization_hints(physics_report, seaming_report, wrinkle_report):
+    """Return actionable tool suggestions for the calling AI agent."""
+    hints = []
+    if physics_report["strain_pct"]["over_limit_area_pct"] > 5.0:
+        hints.append(
+            f"High strain ({physics_report['strain_pct']['p95']}% p95 > {physics_report['strain_pct']['limit']}%): "
+            "call edit_panel(ease_x_mm=+20..40) to add horizontal ease or switch to a stretchier fabric via set_fabric."
+        )
+    for sid, st in seaming_report["seam_groups"].items():
+        if st["mean_gap_mm"] > 20.0:
+            hints.append(
+                f"Seam '{sid}' did not close (mean gap {st['mean_gap_mm']} mm): "
+                "call arrange_panel to bring panels closer, increase sewing_force_max in add_seam, or add width via edit_panel."
+            )
+    if seaming_report["left_right_symmetry_offset_mm"] > 20.0:
+        hints.append(
+            f"Garment shifted off-center ({seaming_report['left_right_symmetry_offset_mm']} mm): "
+            "check arrange_panel location_m X=0 and tighten neckline opening or shoulder seam ranges."
+        )
+    if wrinkle_report["wrinkle_index_p95"] > 0.75:
+        hints.append(
+            f"High tension-field wrinkling (index p95={wrinkle_report['wrinkle_index_p95']}): "
+            "add ease with edit_panel or reduce excess seam pull to relieve uniaxial tension buckling."
+        )
+    return hints
+
+
 def setup_studio(samples=20, res=512):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -718,17 +725,13 @@ def main():
     t0 = time.perf_counter()
     clear_scene()
 
-    fabric_name = job.get("fabric_preset", "cotton_jersey")
+    ws = job["workspace"]
+    fabric_name = ws.get("fabric_preset", "cotton_jersey")
     fabric = dict(FABRIC_PRESETS.get(fabric_name, FABRIC_PRESETS["cotton_jersey"]))
-    fabric.update(job.get("fabric_overrides", {}))
+    fabric.update(ws.get("fabric_overrides", {}))
 
-    avatar_obj, landmarks = create_avatar(job.get("avatar", {}))
-    garment_obj, rest_verts, tris, seam_groups, imported_meta = create_garment_from_pattern(
-        job.get("pattern", {}),
-        fabric,
-        pattern_file=job.get("pattern_file"),
-        panels_json=job.get("panels"),
-    )
+    avatar_obj, landmarks = create_avatar(ws.get("avatar", {}))
+    garment_obj, rest_verts, tris, seam_groups = build_garment_from_workspace(ws, fabric)
 
     frames = int(job.get("frames", 60))
     samples = int(job.get("samples", 20))
@@ -876,13 +879,13 @@ def main():
         "pass": bool(over_strain_pct <= 5.0 and over_stress_pct <= 5.0 and over_pressure_pct <= 5.0),
     }
 
-    ws = fields["wrinkle_state"]
+    ws_state = fields["wrinkle_state"]
     wrinkle_p95 = float(np.percentile(fields["wrinkle_index"], 95))
     wrinkle_report = {
         "method": "Steigmann-Pipkin membrane surface tension tensor (T1, T2) + discrete dihedral curvature (shadow-independent)",
-        "taut_smooth_pct": round(float(100.0 * np.mean(ws == 1)), 1),
-        "tension_field_wrinkle_pct": round(float(100.0 * np.mean(ws == 2)), 1),
-        "slack_gravity_fold_pct": round(float(100.0 * np.mean(ws == 0)), 1),
+        "taut_smooth_pct": round(float(100.0 * np.mean(ws_state == 1)), 1),
+        "tension_field_wrinkle_pct": round(float(100.0 * np.mean(ws_state == 2)), 1),
+        "slack_gravity_fold_pct": round(float(100.0 * np.mean(ws_state == 0)), 1),
         "mean_principal_tension_n_per_m": round(float(np.mean(fields["T1_n_per_m"])), 3),
         "p95_principal_tension_n_per_m": round(float(np.percentile(fields["T1_n_per_m"], 95)), 3),
         "mean_dihedral_curvature_inv_m": round(float(np.mean(fields["mean_curv_inv_m"])), 3),
@@ -894,9 +897,13 @@ def main():
     seaming_report["max_penetration_mm"] = fields["max_penetration_mm"]
     seaming_report["pass"] = bool(seaming_report["pass"] and fields["penetration_count"] == 0)
 
+    hints = build_optimization_hints(physics_report, seaming_report, wrinkle_report)
+
     report = {
+        "workspace_id": ws["workspace_id"],
         "blender_version": bpy.app.version_string,
-        "imported_pattern": imported_meta,
+        "panel_count": len(ws["panels"]),
+        "seam_count": len(ws["seams"]),
         "timing_seconds": {
             "setup": round(t_setup, 3),
             "simulation": round(t_sim, 3),
@@ -916,6 +923,7 @@ def main():
             "views": ["render_front", "render_34", "render_back", "render_silhouette"],
         },
         "pillar_4_surface_tension_wrinkle": wrinkle_report,
+        "optimization_hints": hints,
         "overall_pass": bool(physics_report["pass"] and seaming_report["pass"] and wrinkle_report["pass"]),
         "artifacts": artifacts,
     }

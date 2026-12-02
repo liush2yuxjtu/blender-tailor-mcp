@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""blender-tailor-mcp: Standalone, project-agnostic headless Blender Garment MCP Server.
+"""blender-tailor-mcp (v0.3.0): Stateful Headless Blender 3D Tailor Workbench MCP Server.
 
-Supports both:
-  1. Streamable HTTP MCP (`/mcp`) + artifact download (`/artifacts/<job_id>/<file>`) + `/health`
-  2. Standard MCP stdio (`--transport stdio`) for local agent clients
+Agents interactively Build, Edit, Arrange, Seam, and Verify multi-panel 3D garments
+with zero hardcoded sewing scripts and zero external Python dependencies.
 
-Zero external Python dependencies (pure Python 3 stdlib).
+Supports:
+  - Streamable HTTP MCP (`/mcp`, `/health`, `/artifacts/<workspace_id>/<run_id>/<file>`)
+  - Standard MCP stdio (`--transport stdio`)
 """
 
 import argparse
@@ -23,102 +24,213 @@ from urllib.parse import urlparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 from pattern_io import load_pattern_file
+from workspace import WorkspaceStore
 
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.2.0",
+    "version": "0.3.0",
 }
 PROTOCOL_VERSION = "2025-03-26"
 
 ENGINE_PATH = os.path.join(BASE_DIR, "engine.py")
 COMPARE_PATH = os.path.join(BASE_DIR, "design_compare.py")
-DEFAULT_WORK_DIR = os.environ.get("BLENDER_TAILOR_WORKDIR", os.path.expanduser("~/.local/share/blender-tailor-mcp/jobs"))
+DEFAULT_WORK_DIR = os.environ.get("BLENDER_TAILOR_WORKDIR", os.path.expanduser("~/.local/share/blender-tailor-mcp/workspaces"))
 DEFAULT_BLENDER_BIN = os.environ.get("BLENDER_BIN", os.path.expanduser("~/.local/bin/blender"))
 
 
 TOOLS = [
     {
         "name": "get_capabilities",
-        "description": (
-            "Return Blender version, fabric presets, supported 2D pattern formats (SVG/DXF/JSON), "
-            "and the 4-pillar garment verification capabilities."
-        ),
+        "description": "Return Blender version, fabric presets, supported 2D formats, and the Build/Edit/Arrange/Seam/Verify tool workflow.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "import_pattern_preview",
-        "description": (
-            "Parse a FreeSewing-compatible SVG or ASCII DXF 2D garment pattern file and return "
-            "detected panels, side assignment (front/back), dimensions in mm, and vertex counts."
-        ),
+        "description": "Parse a FreeSewing-compatible SVG or ASCII DXF file and preview detected 2D panels and dimensions (mm).",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "pattern_file": {"type": "string", "description": "Absolute path to an .svg or .dxf pattern file."},
-            },
+            "properties": {"pattern_file": {"type": "string"}},
             "required": ["pattern_file"],
         },
     },
     {
-        "name": "run_garment_verification",
+        "name": "create_workspace",
+        "description": "Create a new stateful 3D garment workbench session with avatar scale and fabric preset.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "default": "garment"},
+                "avatar": {"type": "object", "description": "{width_scale, depth_scale, height_scale}"},
+                "fabric_preset": {"type": "string", "enum": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"], "default": "cotton_jersey"},
+                "fabric_overrides": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "get_workspace",
+        "description": "Inspect the full current state of a workspace (panels, dimensions, 3D arrangements, seams, fabric, and past runs).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}},
+            "required": ["workspace_id"],
+        },
+    },
+    {
+        "name": "add_panel",
+        "description": "Add a 2D garment panel (explicit points_mm polygon or preset_shape: tunic|sleeve|collar) to a workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "panel_id": {"type": "string"},
+                "points_mm": {"type": "array", "description": "List of [x_mm, y_mm] 2D polygon vertices."},
+                "preset_shape": {"type": "string", "enum": ["tunic", "sleeve", "collar"]},
+                "grid_x": {"type": "integer", "default": 22},
+                "grid_z": {"type": "integer", "default": 26},
+                "flip_normal": {"type": "boolean", "default": False},
+                "arrangement": {"type": "object", "description": "{location_m:[x,y,z], rotation_deg:[rx,ry,rz], wrap_cylinder:{radius_m,axis}}"},
+                "color": {"type": "array", "description": "Optional RGBA [r,g,b,a] in 0..1."},
+            },
+            "required": ["workspace_id", "panel_id"],
+        },
+    },
+    {
+        "name": "import_pattern_panels",
+        "description": "Import all 2D panels from a FreeSewing SVG or ASCII DXF file directly into a workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "pattern_file": {"type": "string"},
+                "z_top_m": {"type": "number", "default": 0.67},
+                "y_offset_m": {"type": "number", "default": 0.145},
+            },
+            "required": ["workspace_id", "pattern_file"],
+        },
+    },
+    {
+        "name": "edit_panel",
+        "description": "Edit an existing 2D panel in-place: add horizontal/vertical ease (ease_x_mm, ease_y_mm), scale, replace polygon points, or refine mesh density.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "panel_id": {"type": "string"},
+                "scale_x": {"type": "number"},
+                "scale_y": {"type": "number"},
+                "ease_x_mm": {"type": "number", "description": "Positive adds width ease in mm; negative tightens."},
+                "ease_y_mm": {"type": "number", "description": "Positive adds length in mm; negative shortens."},
+                "replace_points_mm": {"type": "array"},
+                "grid_x": {"type": "integer"},
+                "grid_z": {"type": "integer"},
+                "flip_normal": {"type": "boolean"},
+                "color": {"type": "array"},
+            },
+            "required": ["workspace_id", "panel_id"],
+        },
+    },
+    {
+        "name": "remove_panel",
+        "description": "Remove a panel and any seams attached to it from a workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "panel_id": {"type": "string"},
+            },
+            "required": ["workspace_id", "panel_id"],
+        },
+    },
+    {
+        "name": "arrange_panel",
+        "description": "Position, rotate, or cylindrically wrap a panel in 3D space around the avatar before simulation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "panel_id": {"type": "string"},
+                "location_m": {"type": "array", "description": "[x, y, z] in meters"},
+                "rotation_deg": {"type": "array", "description": "[rx, ry, rz] Euler XYZ in degrees"},
+                "wrap_cylinder": {"type": "object", "description": "{radius_m: float, axis: 'z'|'x'} or null"},
+            },
+            "required": ["workspace_id", "panel_id"],
+        },
+    },
+    {
+        "name": "add_seam",
+        "description": "Create or update a sewing spring connection between any two panel boundary edges and normalized arc ranges [0.0..1.0].",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "seam_id": {"type": "string"},
+                "panel_a": {"type": "string"},
+                "edge_a": {"type": "string", "enum": ["top", "bottom", "left", "right"]},
+                "range_a": {"type": "array", "description": "[u0, u1] in 0..1", "default": [0.0, 1.0]},
+                "panel_b": {"type": "string"},
+                "edge_b": {"type": "string", "enum": ["top", "bottom", "left", "right"]},
+                "range_b": {"type": "array", "description": "[v0, v1] in 0..1", "default": [0.0, 1.0]},
+                "reverse": {"type": "boolean", "default": False},
+                "samples": {"type": "integer", "default": 14},
+                "sewing_force_max": {"type": "number", "default": 14.0},
+            },
+            "required": ["workspace_id", "seam_id", "panel_a", "edge_a", "panel_b", "edge_b"],
+        },
+    },
+    {
+        "name": "remove_seam",
+        "description": "Remove a seam connection from a workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "seam_id": {"type": "string"},
+            },
+            "required": ["workspace_id", "seam_id"],
+        },
+    },
+    {
+        "name": "set_fabric",
+        "description": "Change fabric preset or tune physical parameters (Young's modulus, thickness, mass, bending stiffness, pass/fail limits).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "fabric_preset": {"type": "string", "enum": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"]},
+                "fabric_overrides": {"type": "object"},
+            },
+            "required": ["workspace_id"],
+        },
+    },
+    {
+        "name": "simulate_and_verify",
         "description": (
-            "Run headless Blender 2D-to-3D garment sewing & cloth simulation and compute all 4 verification pillars: "
-            "(1) Strain, Stress, and Fit Pressure maps; "
-            "(2) Seaming closure, arrangement symmetry, and anatomical ease/penetration checks; "
-            "(3) Multi-angle studio renders and silhouette proportions; "
-            "(4) Shadow-independent wrinkle verification using principal membrane surface tension (T1, T2) and curvature."
+            "Compile the workspace into headless Blender, run cloth + sewing simulation, and return all 4 verification pillars "
+            "(Strain/Stress/Pressure maps, Seaming/Fitness, Design renders/proportions, Surface-Tension Wrinkles) plus optimization_hints."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job_name": {"type": "string"},
-                "pattern_file": {"type": "string", "description": "Optional path to .svg or .dxf 2D pattern file."},
-                "panels": {"type": "array", "description": "Optional inline 2D panels [{name, side, points_mm}]."},
-                "fabric_preset": {
-                    "type": "string",
-                    "enum": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"],
-                    "default": "cotton_jersey",
-                },
-                "fabric_overrides": {"type": "object"},
-                "pattern": {"type": "object"},
-                "avatar": {"type": "object"},
+                "workspace_id": {"type": "string"},
                 "frames": {"type": "integer", "default": 60, "minimum": 10, "maximum": 180},
                 "samples": {"type": "integer", "default": 20, "minimum": 4, "maximum": 128},
                 "resolution": {"type": "integer", "default": 512, "minimum": 256, "maximum": 1024},
             },
+            "required": ["workspace_id"],
         },
     },
     {
         "name": "compare_with_design_image",
-        "description": (
-            "Compare a completed job's draped avatar render & silhouette against a conceptual design image. "
-            "Returns silhouette IoU, aspect ratio delta, dominant color CIE76 Delta-E, and a 3-panel comparison PNG."
-        ),
+        "description": "Compare a workspace verification run against a conceptual design image (silhouette IoU, aspect ratio delta, CIE76 Delta-E, 3-panel PNG).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job_id": {"type": "string"},
-                "design_image_path": {"type": "string", "description": "Absolute path to the conceptual design PNG/JPG."},
+                "workspace_id": {"type": "string"},
+                "run_id": {"type": "string", "description": "Optional run_id; defaults to latest run in the workspace."},
+                "design_image_path": {"type": "string"},
             },
-            "required": ["job_id", "design_image_path"],
-        },
-    },
-    {
-        "name": "get_job_report",
-        "description": "Read back the structured 4-pillar verification report and artifact paths/URLs for a completed job_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"job_id": {"type": "string"}},
-            "required": ["job_id"],
-        },
-    },
-    {
-        "name": "list_jobs",
-        "description": "List recent garment verification jobs stored by this MCP server.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"limit": {"type": "integer", "default": 20}},
+            "required": ["workspace_id", "design_image_path"],
         },
     },
 ]
@@ -132,132 +244,91 @@ def get_blender_version(blender_bin):
         return f"unavailable: {exc}"
 
 
-def tool_get_capabilities(blender_bin, work_dir):
-    return {
-        "server": SERVER_INFO,
-        "blender_bin": blender_bin,
-        "blender_version": get_blender_version(blender_bin),
-        "work_dir": work_dir,
-        "pattern_formats": ["svg", "dxf", "inline_json", "parametric_presets"],
-        "fabric_presets": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"],
-        "verification_pillars": {
-            "pillar_1_physics": ["map_strain.png", "map_stress.png", "map_pressure.png"],
-            "pillar_2_fitness": ["seam_groups", "left_right_symmetry_offset_mm", "anatomical_slice_ease", "penetration_vertices_gt_2mm"],
-            "pillar_3_design": ["render_front.png", "render_34.png", "render_back.png", "render_silhouette.png", "compare_with_design_image"],
-            "pillar_4_wrinkle_surface_tension": ["map_surface_tension_wrinkle.png", "taut_smooth_pct", "tension_field_wrinkle_pct", "slack_gravity_fold_pct", "wrinkle_index_p95"],
-        },
+def run_simulate_and_verify(store, args, blender_bin, base_url=None):
+    ws_id = args["workspace_id"]
+    ws = store.load(ws_id)
+    if not ws["panels"]:
+        raise ValueError("Workspace has no panels. Call add_panel or import_pattern_panels first.")
+
+    run_id = f"run_{len(ws['runs']) + 1:02d}_{uuid.uuid4().hex[:6]}"
+    run_dir = os.path.join(store.work_dir, os.path.basename(ws_id), run_id)
+    os.makedirs(run_dir, exist_ok=True)
+
+    job_payload = {
+        "workspace": ws,
+        "frames": int(args.get("frames", 60)),
+        "samples": int(args.get("samples", 20)),
+        "resolution": int(args.get("resolution", 512)),
     }
-
-
-def tool_import_pattern_preview(args):
-    path = args["pattern_file"]
-    panels = load_pattern_file(path)
-    return {
-        "pattern_file": path,
-        "panel_count": len(panels),
-        "panels": [
-            {
-                "name": p["name"],
-                "side": p["side"],
-                "width_mm": p["width_mm"],
-                "height_mm": p["height_mm"],
-                "vertex_count": p["vertex_count"],
-            }
-            for p in panels
-        ],
-    }
-
-
-def tool_run_garment_verification(args, blender_bin, work_dir, base_url=None):
-    os.makedirs(work_dir, exist_ok=True)
-    job_id = f"job_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    job_dir = os.path.join(work_dir, job_id)
-    os.makedirs(job_dir, exist_ok=True)
-
-    job_spec_path = os.path.join(job_dir, "job.json")
-    with open(job_spec_path, "w", encoding="utf-8") as f:
-        json.dump(args or {}, f, indent=2)
+    job_path = os.path.join(run_dir, "job.json")
+    with open(job_path, "w", encoding="utf-8") as f:
+        json.dump(job_payload, f, indent=2)
 
     cmd = [
         blender_bin, "--background", "--python-exit-code", "1",
-        "--python", ENGINE_PATH, "--", "--job", job_spec_path, "--out", job_dir,
+        "--python", ENGINE_PATH, "--", "--job", job_path, "--out", run_dir,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         raise RuntimeError(f"Blender exited with code {proc.returncode}: {(proc.stderr or proc.stdout)[-1200:]}")
 
-    report_path = os.path.join(job_dir, "report.json")
+    report_path = os.path.join(run_dir, "report.json")
     with open(report_path, "r", encoding="utf-8") as f:
         report = json.load(f)
 
-    report["job_id"] = job_id
+    report["run_id"] = run_id
     if base_url:
         report["artifact_urls"] = {
-            k: f"{base_url.rstrip('/')}/artifacts/{job_id}/{os.path.basename(v)}"
+            k: f"{base_url.rstrip('/')}/artifacts/{ws_id}/{run_id}/{os.path.basename(v)}"
             for k, v in report.get("artifacts", {}).items()
         }
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
+
+    store.record_run(
+        ws_id,
+        {
+            "run_id": run_id,
+            "overall_pass": report["overall_pass"],
+            "strain_p95": report["pillar_1_physics_limitation"]["strain_pct"]["p95"],
+            "mean_seam_gap_mm": report["pillar_2_fitness_seaming_limitation"]["overall_mean_seam_gap_mm"],
+            "wrinkle_index_p95": report["pillar_4_surface_tension_wrinkle"]["wrinkle_index_p95"],
+            "total_seconds": report["timing_seconds"]["total"],
+        },
+    )
     return report
 
 
-def tool_compare_with_design_image(args, blender_bin, work_dir, base_url=None):
-    job_id = os.path.basename(str(args["job_id"]))
+def run_compare_with_design_image(store, args, blender_bin, base_url=None):
+    ws_id = os.path.basename(str(args["workspace_id"]))
+    ws = store.load(ws_id)
+    run_id = args.get("run_id") or (ws["runs"][-1]["run_id"] if ws["runs"] else None)
+    if not run_id:
+        raise ValueError("No simulation runs found in workspace. Call simulate_and_verify first.")
+    run_dir = os.path.join(store.work_dir, ws_id, os.path.basename(run_id))
+    render_path = os.path.join(run_dir, "render_front.png")
+    sil_path = os.path.join(run_dir, "render_silhouette.png")
     design_path = str(args["design_image_path"])
-    job_dir = os.path.join(work_dir, job_id)
-    render_path = os.path.join(job_dir, "render_front.png")
-    sil_path = os.path.join(job_dir, "render_silhouette.png")
-    if not os.path.isfile(render_path) or not os.path.isfile(sil_path):
-        raise FileNotFoundError(f"Render artifacts not found for {job_id}")
-    if not os.path.isfile(design_path):
-        raise FileNotFoundError(f"Design image not found: {design_path}")
 
     cmd = [
         blender_bin, "--background", "--python-exit-code", "1",
         "--python", COMPARE_PATH, "--",
-        "--design", design_path, "--render", render_path, "--silhouette", sil_path, "--out", job_dir,
+        "--design", design_path, "--render", render_path, "--silhouette", sil_path, "--out", run_dir,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"Design comparison failed: {(proc.stderr or proc.stdout)[-1000:]}")
 
-    with open(os.path.join(job_dir, "design_comparison.json"), "r", encoding="utf-8") as f:
-        result = json.load(f)
-    result["job_id"] = job_id
+    with open(os.path.join(run_dir, "design_comparison.json"), "r", encoding="utf-8") as f:
+        res = json.load(f)
+    res["workspace_id"] = ws_id
+    res["run_id"] = run_id
     if base_url:
-        result["comparison_sheet_url"] = f"{base_url.rstrip('/')}/artifacts/{job_id}/design_comparison.png"
-    return result
+        res["comparison_sheet_url"] = f"{base_url.rstrip('/')}/artifacts/{ws_id}/{run_id}/design_comparison.png"
+    return res
 
 
-def tool_get_job_report(args, work_dir):
-    job_id = os.path.basename(str(args["job_id"]))
-    report_path = os.path.join(work_dir, job_id, "report.json")
-    if not os.path.isfile(report_path):
-        raise FileNotFoundError(f"Job report not found for {job_id}")
-    with open(report_path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def tool_list_jobs(args, work_dir):
-    limit = int((args or {}).get("limit", 20))
-    if not os.path.isdir(work_dir):
-        return {"jobs": []}
-    jobs = []
-    for entry in sorted(os.listdir(work_dir), reverse=True)[:limit]:
-        rp = os.path.join(work_dir, entry, "report.json")
-        if os.path.isfile(rp):
-            with open(rp, "r", encoding="utf-8") as f:
-                r = json.load(f)
-            jobs.append({
-                "job_id": entry,
-                "overall_pass": r.get("overall_pass"),
-                "fabric_preset": r.get("pillar_1_physics_limitation", {}).get("fabric_preset"),
-                "total_seconds": r.get("timing_seconds", {}).get("total"),
-            })
-    return {"jobs": jobs}
-
-
-def handle_mcp_request(req, blender_bin, work_dir, base_url=None):
+def handle_mcp_request(req, store, blender_bin, base_url=None):
     method = req.get("method")
     req_id = req.get("id")
     params = req.get("params") or {}
@@ -266,11 +337,7 @@ def handle_mcp_request(req, blender_bin, work_dir, base_url=None):
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": SERVER_INFO,
-            },
+            "result": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO},
         }
     if method == "notifications/initialized":
         return None
@@ -280,22 +347,107 @@ def handle_mcp_request(req, blender_bin, work_dir, base_url=None):
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
         name = params.get("name")
-        arguments = params.get("arguments") or {}
+        a = params.get("arguments") or {}
         try:
             if name == "get_capabilities":
-                data = tool_get_capabilities(blender_bin, work_dir)
+                data = {
+                    "server": SERVER_INFO,
+                    "blender_version": get_blender_version(blender_bin),
+                    "workflow": "create_workspace -> add_panel/import_pattern_panels -> arrange_panel -> add_seam -> simulate_and_verify -> edit_panel/arrange_panel -> simulate_and_verify",
+                    "fabric_presets": ["cotton_jersey", "woven_cotton", "silk_charmeuse", "denim"],
+                    "tools": [t["name"] for t in TOOLS],
+                }
             elif name == "import_pattern_preview":
-                data = tool_import_pattern_preview(arguments)
-            elif name == "run_garment_verification":
-                data = tool_run_garment_verification(arguments, blender_bin, work_dir, base_url=base_url)
+                panels = load_pattern_file(a["pattern_file"])
+                data = {
+                    "pattern_file": a["pattern_file"],
+                    "panel_count": len(panels),
+                    "panels": [
+                        {"name": p["name"], "side": p["side"], "width_mm": p["width_mm"], "height_mm": p["height_mm"], "vertex_count": p["vertex_count"]}
+                        for p in panels
+                    ],
+                }
+            elif name == "create_workspace":
+                data = store.create(
+                    name=a.get("name", "garment"),
+                    avatar=a.get("avatar"),
+                    fabric_preset=a.get("fabric_preset", "cotton_jersey"),
+                    fabric_overrides=a.get("fabric_overrides"),
+                )
+            elif name == "get_workspace":
+                data = store.load(a["workspace_id"])
+            elif name == "add_panel":
+                data = store.add_panel(
+                    workspace_id=a["workspace_id"],
+                    panel_id=a["panel_id"],
+                    points_mm=a.get("points_mm"),
+                    preset_shape=a.get("preset_shape"),
+                    grid_x=a.get("grid_x", 22),
+                    grid_z=a.get("grid_z", 26),
+                    flip_normal=a.get("flip_normal", False),
+                    arrangement=a.get("arrangement"),
+                    color=a.get("color"),
+                )
+            elif name == "import_pattern_panels":
+                data = store.import_pattern_panels(
+                    workspace_id=a["workspace_id"],
+                    pattern_file=a["pattern_file"],
+                    z_top_m=a.get("z_top_m", 0.67),
+                    y_offset_m=a.get("y_offset_m", 0.145),
+                )
+            elif name == "edit_panel":
+                data = store.edit_panel(
+                    workspace_id=a["workspace_id"],
+                    panel_id=a["panel_id"],
+                    scale_x=a.get("scale_x"),
+                    scale_y=a.get("scale_y"),
+                    ease_x_mm=a.get("ease_x_mm"),
+                    ease_y_mm=a.get("ease_y_mm"),
+                    replace_points_mm=a.get("replace_points_mm"),
+                    grid_x=a.get("grid_x"),
+                    grid_z=a.get("grid_z"),
+                    flip_normal=a.get("flip_normal"),
+                    color=a.get("color"),
+                )
+            elif name == "remove_panel":
+                data = store.remove_panel(a["workspace_id"], a["panel_id"])
+            elif name == "arrange_panel":
+                data = store.arrange_panel(
+                    workspace_id=a["workspace_id"],
+                    panel_id=a["panel_id"],
+                    location_m=a.get("location_m"),
+                    rotation_deg=a.get("rotation_deg"),
+                    wrap_cylinder=a.get("wrap_cylinder"),
+                )
+            elif name == "add_seam":
+                data = store.add_seam(
+                    workspace_id=a["workspace_id"],
+                    seam_id=a["seam_id"],
+                    panel_a=a["panel_a"],
+                    edge_a=a["edge_a"],
+                    panel_b=a["panel_b"],
+                    edge_b=a["edge_b"],
+                    range_a=a.get("range_a"),
+                    range_b=a.get("range_b"),
+                    reverse=a.get("reverse", False),
+                    samples=a.get("samples", 14),
+                    sewing_force_max=a.get("sewing_force_max", 14.0),
+                )
+            elif name == "remove_seam":
+                data = store.remove_seam(a["workspace_id"], a["seam_id"])
+            elif name == "set_fabric":
+                data = store.set_fabric(
+                    workspace_id=a["workspace_id"],
+                    fabric_preset=a.get("fabric_preset"),
+                    fabric_overrides=a.get("fabric_overrides"),
+                )
+            elif name == "simulate_and_verify":
+                data = run_simulate_and_verify(store, a, blender_bin, base_url=base_url)
             elif name == "compare_with_design_image":
-                data = tool_compare_with_design_image(arguments, blender_bin, work_dir, base_url=base_url)
-            elif name == "get_job_report":
-                data = tool_get_job_report(arguments, work_dir)
-            elif name == "list_jobs":
-                data = tool_list_jobs(arguments, work_dir)
+                data = run_compare_with_design_image(store, a, blender_bin, base_url=base_url)
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -315,18 +467,18 @@ def handle_mcp_request(req, blender_bin, work_dir, base_url=None):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-def run_stdio(blender_bin, work_dir):
+def run_stdio(store, blender_bin):
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        resp = handle_mcp_request(json.loads(line), blender_bin, work_dir, base_url=None)
+        resp = handle_mcp_request(json.loads(line), store, blender_bin, base_url=None)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
 
 
-def run_http(host, port, blender_bin, work_dir):
+def run_http(host, port, store, blender_bin):
     sessions = set()
     lock = threading.Lock()
 
@@ -352,8 +504,8 @@ def run_http(host, port, blender_bin, work_dir):
                 return
             if parsed.path.startswith("/artifacts/"):
                 parts = parsed.path.split("/")
-                if len(parts) == 4:
-                    fpath = os.path.join(work_dir, os.path.basename(parts[2]), os.path.basename(parts[3]))
+                if len(parts) == 5:
+                    fpath = os.path.join(store.work_dir, os.path.basename(parts[2]), os.path.basename(parts[3]), os.path.basename(parts[4]))
                     if os.path.isfile(fpath):
                         ctype = mimetypes.guess_type(fpath)[0] or "application/octet-stream"
                         with open(fpath, "rb") as f:
@@ -388,7 +540,7 @@ def run_http(host, port, blender_bin, work_dir):
             elif self.headers.get("Mcp-Session-Id"):
                 extra["Mcp-Session-Id"] = self.headers.get("Mcp-Session-Id")
 
-            resp = handle_mcp_request(req, blender_bin, work_dir, base_url=base_url)
+            resp = handle_mcp_request(req, store, blender_bin, base_url=base_url)
             if resp is None:
                 self.send_response(202)
                 self.end_headers()
@@ -401,7 +553,7 @@ def run_http(host, port, blender_bin, work_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="blender-tailor-mcp: Headless Blender Garment Verification MCP Server")
+    parser = argparse.ArgumentParser(description="blender-tailor-mcp: Stateful Headless Blender Garment Workbench MCP")
     parser.add_argument("--transport", choices=["http", "stdio"], default="http")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=57381)
@@ -409,10 +561,11 @@ def main():
     parser.add_argument("--workdir", default=DEFAULT_WORK_DIR)
     args = parser.parse_args()
 
+    store = WorkspaceStore(args.workdir)
     if args.transport == "stdio":
-        run_stdio(args.blender, args.workdir)
+        run_stdio(store, args.blender)
     else:
-        run_http(args.host, args.port, args.blender, args.workdir)
+        run_http(args.host, args.port, store, args.blender)
 
 
 if __name__ == "__main__":
