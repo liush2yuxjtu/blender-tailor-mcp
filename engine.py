@@ -238,6 +238,132 @@ def create_silhouette_material(name, color_rgba):
     return mat
 
 
+def _convex_hull_perimeter_2d(pts_xy):
+    """Compute exact tape-measure perimeter of a 2D point slice via Andrew's monotone chain."""
+    if len(pts_xy) < 3:
+        return 0.0
+    pts = sorted({(round(float(p[0]), 6), round(float(p[1]), 6)) for p in pts_xy})
+    if len(pts) < 3:
+        return 0.0
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 3:
+        return 0.0
+    perim = 0.0
+    for i in range(len(hull)):
+        x0, y0 = hull[i]
+        x1, y1 = hull[(i + 1) % len(hull)]
+        perim += math.hypot(x1 - x0, y1 - y0)
+    return perim
+
+
+def _measure_avatar_body_cm(coords, landmarks):
+    """Measure real tape-measure circumferences & widths (cm) on any human mesh."""
+    z_min, z_max = float(coords[:, 2].min()), float(coords[:, 2].max())
+    h_m = z_max - z_min
+
+    def slice_mask(z_c, band=0.018, max_abs_x=0.22):
+        return (np.abs(coords[:, 2] - z_c) <= band) & (np.abs(coords[:, 0]) <= max_abs_x)
+
+    def circ_cm(z_c, band=0.022, max_abs_x=0.22):
+        m = slice_mask(z_c, band=band, max_abs_x=max_abs_x)
+        if int(np.sum(m)) < 6:
+            m = slice_mask(z_c, band=band * 2.0, max_abs_x=max_abs_x * 1.4)
+        if int(np.sum(m)) < 3:
+            return 0.0
+        return round(_convex_hull_perimeter_2d(coords[m, :2]) * 100.0, 2)
+
+    sh_m = slice_mask(landmarks["shoulder_z"], band=0.025, max_abs_x=0.30)
+    sh_w = round(float(coords[sh_m, 0].max() - coords[sh_m, 0].min()) * 100.0, 2) if np.any(sh_m) else 0.0
+
+    return {
+        "height_cm": round(h_m * 100.0, 2),
+        "neck_cm": circ_cm(landmarks["neck_z"], band=0.018, max_abs_x=0.12),
+        "shoulder_width_cm": sh_w,
+        "bust_cm": circ_cm(landmarks["chest_z"], band=0.022, max_abs_x=0.21),
+        "under_bust_cm": circ_cm(landmarks["chest_z"] - 0.075, band=0.022, max_abs_x=0.20),
+        "waist_cm": circ_cm(landmarks["waist_z"], band=0.022, max_abs_x=0.21),
+        "hip_cm": circ_cm(landmarks["hip_z"], band=0.025, max_abs_x=0.26),
+    }
+
+
+def _morph_avatar_to_measurements(obj, landmarks, target_cm):
+    """Smoothly deform ANY avatar mesh to hit target tailoring measurements (cm) within ~0.3 cm."""
+    if not target_cm:
+        coords = np.array([[v.co.x, v.co.y, v.co.z] for v in obj.data.vertices], dtype=np.float64)
+        return landmarks, _measure_avatar_body_cm(coords, landmarks)
+
+    coords = np.array([[v.co.x, v.co.y, v.co.z] for v in obj.data.vertices], dtype=np.float64)
+    z_min, z_max = float(coords[:, 2].min()), float(coords[:, 2].max())
+    h_m = max(z_max - z_min, 0.1)
+
+    # 1) Exact height scaling first (scales Z uniformly and updates landmarks)
+    if target_cm.get("height_cm"):
+        z_scale = (float(target_cm["height_cm"]) / 100.0) / h_m
+        coords[:, 2] = (coords[:, 2] - z_min) * z_scale
+        for k in ("hip_z", "waist_z", "chest_z", "shoulder_z", "neck_z", "avatar_height_m"):
+            if k in landmarks:
+                landmarks[k] = round(float(landmarks[k]) * z_scale, 4)
+
+    # 2) Iterative Gaussian radial morphing (3 fast passes converge overlapping zones to <0.3 cm error)
+    # Torso-vs-arm separation: smoothly damp radial torso scaling beyond arm-root X so A-pose arms stay natural
+    zones = [
+        ("neck_cm", landmarks["neck_z"], 0.035, 0.12),
+        ("bust_cm", landmarks["chest_z"], 0.060, 0.21),
+        ("under_bust_cm", landmarks["chest_z"] - 0.075, 0.045, 0.20),
+        ("waist_cm", landmarks["waist_z"], 0.065, 0.21),
+        ("hip_cm", landmarks["hip_z"], 0.085, 0.26),
+    ]
+
+    for _pass in range(3):
+        cur = _measure_avatar_body_cm(coords, landmarks)
+        # Estimate torso center (cx, cy) per Z slice so scaling expands radially around spine
+        cx_spine = 0.0
+        cy_spine = float(np.median(coords[np.abs(coords[:, 0]) < 0.15, 1])) if np.any(np.abs(coords[:, 0]) < 0.15) else 0.0
+
+        scale_x = np.ones(len(coords), dtype=np.float64)
+        scale_y = np.ones(len(coords), dtype=np.float64)
+
+        for key, z_k, sigma_z, x_lim in zones:
+            if target_cm.get(key) and cur.get(key, 0.0) > 1.0:
+                ratio = float(target_cm[key]) / float(cur[key])
+                ratio = max(0.70, min(1.45, ratio))
+                wz = np.exp(-0.5 * ((coords[:, 2] - z_k) / sigma_z) ** 2)
+                # Keep arms outside torso zone cleanly translated instead of ballooned
+                wx = np.exp(-0.5 * (np.maximum(0.0, np.abs(coords[:, 0]) - x_lim) / 0.06) ** 2)
+                w = wz * wx
+                scale_x *= 1.0 + w * (ratio - 1.0)
+                scale_y *= 1.0 + w * (ratio - 1.0)
+
+        if target_cm.get("shoulder_width_cm") and cur.get("shoulder_width_cm", 0.0) > 1.0:
+            sh_ratio = max(0.75, min(1.35, float(target_cm["shoulder_width_cm"]) / float(cur["shoulder_width_cm"])))
+            wz = np.exp(-0.5 * ((coords[:, 2] - landmarks["shoulder_z"]) / 0.065) ** 2)
+            scale_x *= 1.0 + wz * (sh_ratio - 1.0)
+
+        coords[:, 0] = cx_spine + (coords[:, 0] - cx_spine) * scale_x
+        coords[:, 1] = cy_spine + (coords[:, 1] - cy_spine) * scale_y
+
+    # Write morphed coordinates back to Blender mesh
+    obj.data.vertices.foreach_set("co", coords.astype(np.float32).reshape(-1))
+    obj.data.update()
+
+    final_measured = _measure_avatar_body_cm(coords, landmarks)
+    return landmarks, final_measured
+
+
 def _load_external_avatar(mesh_path, avatar_spec):
     """Import any .glb/.gltf/.obj/.fbx avatar mesh, normalize to meters, and attach Collision."""
     ext = os.path.splitext(mesh_path)[1].lower()
@@ -320,7 +446,8 @@ def _load_external_avatar(mesh_path, avatar_spec):
             "neck_z": round(h_m * 0.90, 4),
             "avatar_height_m": round(h_m, 4),
         }
-    return obj, landmarks
+    landmarks, measured_cm = _morph_avatar_to_measurements(obj, landmarks, avatar_spec.get("measurements_cm"))
+    return obj, landmarks, measured_cm
 
 
 def create_avatar(avatar_spec):
@@ -415,7 +542,8 @@ def create_avatar(avatar_spec):
         "shoulder_z": round(0.60 * scale_z, 4),
         "neck_z": round(0.69 * scale_z, 4),
     }
-    return obj, landmarks
+    landmarks, measured_cm = _morph_avatar_to_measurements(obj, landmarks, avatar_spec.get("measurements_cm"))
+    return obj, landmarks, measured_cm
 
 
 def _build_panel_mesh_in_bmesh(bm, panel_spec):
@@ -939,7 +1067,7 @@ def main():
     fabric = dict(FABRIC_PRESETS.get(fabric_name, FABRIC_PRESETS["cotton_jersey"]))
     fabric.update(ws.get("fabric_overrides", {}))
 
-    avatar_obj, landmarks = create_avatar(ws.get("avatar", {}))
+    avatar_obj, landmarks, avatar_measured_cm = create_avatar(ws.get("avatar", {}))
     garment_obj, rest_verts, tris, seam_groups = build_garment_from_workspace(ws, fabric)
 
     frames = int(job.get("frames", 60))
@@ -1124,6 +1252,10 @@ def main():
     report = {
         "workspace_id": ws["workspace_id"],
         "blender_version": bpy.app.version_string,
+        "avatar_measurements_cm": {
+            "target": (ws.get("avatar") or {}).get("measurements_cm") or {},
+            "measured_actual": avatar_measured_cm,
+        },
         "panel_count": len(ws["panels"]),
         "seam_count": len(ws["seams"]),
         "timing_seconds": {

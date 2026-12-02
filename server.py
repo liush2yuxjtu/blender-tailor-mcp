@@ -29,7 +29,7 @@ from workspace import WorkspaceStore
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.4.0",
+    "version": "0.5.0",
 }
 FABRIC_ENUM = [
     "cotton_jersey", "woven_cotton", "silk_charmeuse", "denim",
@@ -225,6 +225,26 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {"workspace_id": {"type": "string"}},
+            "required": ["workspace_id"],
+        },
+    },
+    {
+        "name": "set_avatar_measurements",
+        "description": (
+            "Parametrically morph ANY avatar (procedural or external .glb/.obj/.fbx) to exact human body measurements in cm "
+            "(height_cm, neck_cm, shoulder_width_cm, bust_cm, under_bust_cm, waist_cm, hip_cm) or a standard size_preset (XS..XXL)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "size_preset": {"type": "string", "enum": ["XS", "S", "M", "L", "XL", "XXL"]},
+                "measurements_cm": {
+                    "type": "object",
+                    "description": "Exact body measurements in cm: {height_cm, neck_cm, shoulder_width_cm, bust_cm, under_bust_cm, waist_cm, hip_cm}.",
+                },
+                "mesh_path": {"type": "string", "description": "Optional external avatar .glb/.obj/.fbx path."},
+            },
             "required": ["workspace_id"],
         },
     },
@@ -487,6 +507,13 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 )
             elif name == "get_seam_lengths":
                 data = store.get_seam_lengths(a["workspace_id"])
+            elif name == "set_avatar_measurements":
+                data = store.set_avatar_measurements(
+                    workspace_id=a["workspace_id"],
+                    size_preset=a.get("size_preset"),
+                    measurements_cm=a.get("measurements_cm"),
+                    mesh_path=a.get("mesh_path"),
+                )
             elif name == "set_fabric":
                 data = store.set_fabric(
                     workspace_id=a["workspace_id"],

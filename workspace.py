@@ -289,6 +289,33 @@ class WorkspaceStore:
         self.save(ws)
         return {"fabric_preset": ws["fabric_preset"], "fabric_overrides": ws["fabric_overrides"]}
 
+    def set_avatar_measurements(self, workspace_id, size_preset=None, measurements_cm=None, mesh_path=None):
+        """Morph the avatar dynamically to a standard size preset (XS..XXL) or exact human measurements in cm."""
+        SIZE_PRESETS_CM = {
+            "XS": {"height_cm": 160.0, "neck_cm": 32.0, "shoulder_width_cm": 36.5, "bust_cm": 80.0, "under_bust_cm": 68.0, "waist_cm": 60.0, "hip_cm": 86.0},
+            "S":  {"height_cm": 164.0, "neck_cm": 33.0, "shoulder_width_cm": 37.5, "bust_cm": 84.0, "under_bust_cm": 72.0, "waist_cm": 64.0, "hip_cm": 90.0},
+            "M":  {"height_cm": 168.0, "neck_cm": 34.5, "shoulder_width_cm": 39.0, "bust_cm": 89.0, "under_bust_cm": 76.0, "waist_cm": 69.0, "hip_cm": 95.0},
+            "L":  {"height_cm": 171.0, "neck_cm": 36.0, "shoulder_width_cm": 40.5, "bust_cm": 95.0, "under_bust_cm": 82.0, "waist_cm": 76.0, "hip_cm": 102.0},
+            "XL": {"height_cm": 174.0, "neck_cm": 37.5, "shoulder_width_cm": 42.0, "bust_cm": 103.0, "under_bust_cm": 89.0, "waist_cm": 85.0, "hip_cm": 110.0},
+            "XXL": {"height_cm": 176.0, "neck_cm": 39.0, "shoulder_width_cm": 43.5, "bust_cm": 112.0, "under_bust_cm": 97.0, "waist_cm": 94.0, "hip_cm": 119.0},
+        }
+        ws = self.load(workspace_id)
+        av = ws.setdefault("avatar", {})
+        cur_m = dict(av.get("measurements_cm") or {})
+        if size_preset:
+            key = str(size_preset).upper()
+            if key not in SIZE_PRESETS_CM:
+                raise ValueError(f"Unknown size_preset '{size_preset}'. Available: {list(SIZE_PRESETS_CM.keys())}")
+            cur_m.update(SIZE_PRESETS_CM[key])
+        if measurements_cm:
+            for k, v in measurements_cm.items():
+                cur_m[k] = round(float(v), 2)
+        av["measurements_cm"] = cur_m
+        if mesh_path is not None:
+            av["mesh_path"] = mesh_path
+        self.save(ws)
+        return {"workspace_id": workspace_id, "avatar": av}
+
     def list_arrange_points(self, workspace_id):
         """Return Style3D-style named anatomical arrangement points on the avatar."""
         ws = self.load(workspace_id)
