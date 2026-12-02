@@ -24,13 +24,14 @@ from urllib.parse import urlparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 from blame import diagnose_5way_blame
+from pattern_export import export_production_pattern
 from pattern_io import load_pattern_file
 from workspace import WorkspaceStore
 
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.6.0",
+    "version": "0.7.0",
 }
 FABRIC_ENUM = [
     "cotton_jersey", "woven_cotton", "silk_charmeuse", "denim",
@@ -308,6 +309,23 @@ TOOLS = [
             "required": ["workspace_id"],
         },
     },
+    {
+        "name": "export_production_pattern",
+        "description": (
+            "Export factory-ready 2D patterns from a workspace: industry-standard ASCII AAMA-DXF "
+            "(layers: 1=cut boundary with seam allowance, 8=net sewline, 7=grainline, 4=notches, 19=labels) "
+            "plus 1:1 mm production SVG."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "seam_allowance_mm": {"type": "number", "default": 10.0},
+                "base_name": {"type": "string"},
+            },
+            "required": ["workspace_id"],
+        },
+    },
 ]
 
 
@@ -556,6 +574,20 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 data = diagnose_5way_blame(ws, rep, seam_lengths=seam_lens, design_comparison=cmp_data)
                 data["workspace_id"] = ws_id
                 data["run_id"] = run_id
+            elif name == "export_production_pattern":
+                ws_id = os.path.basename(str(a["workspace_id"]))
+                ws = store.load(ws_id)
+                out_dir = os.path.join(store.work_dir, ws_id, "production_pattern")
+                data = export_production_pattern(
+                    ws,
+                    out_dir=out_dir,
+                    seam_allowance_mm=float(a.get("seam_allowance_mm", 10.0)),
+                    base_name=a.get("base_name"),
+                )
+                data["workspace_id"] = ws_id
+                if base_url:
+                    data["dxf_url"] = f"{base_url.rstrip('/')}/artifacts/{ws_id}/production_pattern/{os.path.basename(data['dxf_path'])}"
+                    data["svg_url"] = f"{base_url.rstrip('/')}/artifacts/{ws_id}/production_pattern/{os.path.basename(data['svg_path'])}"
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
 
