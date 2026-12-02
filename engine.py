@@ -182,6 +182,36 @@ def create_avatar(avatar_spec):
             bm.faces.new((r0[i], r0[ni], r1[ni], r1[i]))
     bm.faces.new(list(reversed(rings[0])))
     bm.faces.new(rings[-1])
+
+    if avatar_spec.get("include_arms", False):
+        # Tapered arm cylinders hanging naturally at +/- X for sleeve collision
+        arm_segs = 18
+        arm_slices = [
+            (0.585, 0.205, 0.052),  # shoulder cap
+            (0.450, 0.228, 0.044),  # upper arm
+            (0.300, 0.242, 0.038),  # elbow
+            (0.140, 0.252, 0.031),  # forearm
+            (0.020, 0.258, 0.026),  # wrist
+        ]
+        for side in (-1.0, 1.0):
+            arm_rings = []
+            for z, cx, rad in arm_slices:
+                ring = []
+                for i in range(arm_segs):
+                    a = 2.0 * math.pi * i / arm_segs
+                    vx = (side * cx + rad * math.cos(a)) * scale_x
+                    vy = (rad * math.sin(a)) * scale_y
+                    vz = z * scale_z
+                    ring.append(bm.verts.new((vx, vy, vz)))
+                arm_rings.append(ring)
+            for r_idx in range(len(arm_rings) - 1):
+                r0, r1 = arm_rings[r_idx], arm_rings[r_idx + 1]
+                for i in range(arm_segs):
+                    ni = (i + 1) % arm_segs
+                    bm.faces.new((r0[i], r0[ni], r1[ni], r1[i]))
+            bm.faces.new(list(reversed(arm_rings[0])))
+            bm.faces.new(arm_rings[-1])
+
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
 
     mesh = bpy.data.meshes.new("AvatarMesh")
