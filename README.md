@@ -9,13 +9,17 @@ Instead of a rigid hardcoded sewing script, `blender-tailor-mcp` exposes a **sta
 ## Agent Optimization Loop
 
 ```text
-create_workspace (avatar + fabric)
+analyze_design_image (extract visual cues + color palette + body table)
+  → create_design_spec / validate_design_spec / compile_design_spec (canonical design_spec.json)
+  → create_workspace (avatar + fabric)
   → add_panel / import_pattern_panels (FreeSewing SVG, ASCII DXF, or 2D JSON polygons)
-  → arrange_panel (3D position, rotation, cylindrical wrap around torso / arms / neck)
+  → arrange_panel / arrange_panel_to_point (3D position, rotation, cylindrical wrap around torso / arms / neck)
   → add_seam (connect any panel A edge [u0..u1] ↔ panel B edge [v0..v1] with sewing force)
   → simulate_and_verify (4-pillar physics + renders + optimization_hints)
-  → edit_panel / arrange_panel / set_fabric (add ease, reposition, tune seams)
+  → compare_with_design_image → diagnose_and_blame (5-way root-cause blame)
+  → edit_panel / arrange_panel / set_fabric / update design_spec.json
   → simulate_and_verify (re-verify until all 4 pillars pass)
+  → export_production_pattern (factory AAMA-DXF + 1:1 mm SVG)
 ```
 
 ---
@@ -39,18 +43,20 @@ create_workspace (avatar + fabric)
 
 ---
 
-## MCP Toolset (18 Tools)
+## MCP Toolset (24 Tools)
 
 | Category | Tools |
 |---|---|
+| **Design Spec** | `analyze_design_image` (zero-dep visual cues + Hex/RGB255/Linear RGB palette), `create_design_spec` (canonical DesignSpec v1 + elastic shrinkage math), `validate_design_spec` (engineering invariants), `compile_design_spec` (dual Blender + Style3D plans) |
 | **Build & Avatar** | `create_workspace`, `set_avatar_measurements` (`XS`–`XXL` or exact cm morphing on any `.glb`/`.obj`/`.fbx` or procedural avatar), `add_panel`, `import_pattern_panels`, `get_workspace`, `import_pattern_preview` |
 | **Edit** | `edit_panel` (`ease_x_mm`, `ease_y_mm`, `scale_x/y`, `replace_points_mm`), `remove_panel`, `set_fabric` (10 open textile presets) |
 | **Arrange & Seam** | `list_arrange_points`, `arrange_panel_to_point`, `arrange_panel` (`location_m`, `rotation_deg`, `wrap_cylinder`), `add_seam`, `remove_seam`, `get_seam_lengths` |
-| **Verify & Blame** | `simulate_and_verify` (4 pillars + maps), `compare_with_design_image` (IoU, aspect delta, CIE76 $\Delta E$), `diagnose_and_blame` (5-way root-cause blame across `specs`, `pattern`, `seaming`, `arrangement`, `fabric`), `get_capabilities` |
+| **Verify, Blame & Export** | `simulate_and_verify` (4 pillars + maps), `compare_with_design_image` (IoU, aspect delta, CIE76 $\Delta E$), `diagnose_and_blame` (5-way root-cause blame across `specs`, `pattern`, `seaming`, `arrangement`, `fabric`), `export_production_pattern` (AAMA-DXF + 1:1 mm SVG), `get_capabilities` |
 
-### Installable Agent Skill
+### Installable Agent Skills
 
-Copy `skills/garment-verify-and-blame/SKILL.md` into your agent's skills directory (`.claude/skills/` or global skills) to teach any AI agent the 4-gate runtime verification loop and 5-way root-cause blame decision tree.
+- `skills/design-image-to-spec/SKILL.md`: teaches any AI agent to convert a conceptual design image into a validated `design_spec.json` and dual-backend plans before patterning.
+- `skills/garment-verify-and-blame/SKILL.md`: teaches any AI agent the 4-gate runtime verification loop and 5-way root-cause blame decision tree.
 
 ---
 

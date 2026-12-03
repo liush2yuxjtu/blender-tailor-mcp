@@ -162,6 +162,7 @@ def diagnose_5way_blame(workspace, report, seam_lengths=None, design_comparison=
     # --- 4. Conceptual Design Comparison attribution (SPECS vs FABRIC vs ARRANGEMENT) ---
     if design_comparison:
         iou = float(design_comparison.get("silhouette_iou", 1.0))
+        torso_iou = float(design_comparison.get("torso_iou", iou))
         aspect_delta = float(design_comparison.get("aspect_ratio_delta", 0.0))
         delta_e = float(design_comparison.get("color_delta_e_cie76", 0.0))
 
@@ -172,24 +173,41 @@ def diagnose_5way_blame(workspace, report, seam_lengths=None, design_comparison=
                 "severity": "low",
                 "confidence": 0.80,
                 "symptom": f"Color mismatch vs concept image (CIE76 Delta-E={delta_e} > 18.0; render RGB={design_comparison.get('render_dominant_rgb')} vs design RGB={design_comparison.get('design_dominant_rgb')}).",
-                "why_not_other": "Color difference is purely a material/shader appearance property (remember Blender Cycles takes linear RGB ≈ sRGB^2.2).",
+                "why_not_other": "Color difference is purely a material/shader appearance property (use blender_rgba_linear from DesignSpec v1).",
                 "recommended_tools": [
-                    "edit_panel(..., color=[r_lin, g_lin, b_lin, 1.0]) or set_fabric(..., fabric_overrides={'base_color': [...]})",
+                    "edit_panel(..., color=design_spec.zones[i].color.blender_rgba_linear) or set_fabric(..., fabric_overrides={'base_color': [...]})",
                 ],
             })
 
-        if iou < 0.60 or aspect_delta > 0.25:
-            # If seams & strain are good but silhouette still misses concept -> SPECS (pose/length/flare/sleeve style)
+        if max(iou, torso_iou) < 0.60 or (aspect_delta > 0.25 and torso_iou < 0.72):
             blame_scores["specs"] += 0.78
             findings.append({
                 "blame": "specs",
                 "severity": "medium",
                 "confidence": 0.78,
-                "symptom": f"Silhouette mismatch vs concept design (IoU={iou} < 0.60, aspect_ratio_delta={aspect_delta} > 0.25).",
-                "why_not_other": "Check whether garment length, waist-to-hem flare, sleeve fullness, or avatar pose (A-pose vs arms-down dress form) diverges from the design spec.",
+                "symptom": f"Silhouette mismatch vs concept design (full IoU={iou}, torso IoU={torso_iou}, aspect_ratio_delta={aspect_delta}).",
+                "why_not_other": "Even the pose-decoupled torso silhouette diverges from the concept design spec; verify target length, flare, or avatar size.",
                 "recommended_tools": [
-                    "set_avatar_measurements(workspace_id, ...) -> verify avatar size matches design spec (e.g. Size M)",
-                    "edit_panel(workspace_id, ..., ease_y_mm=...) -> adjust garment length / hem flare to match concept silhouette",
+                    "set_avatar_measurements(workspace_id, ...) -> verify avatar size matches DesignSpec v1",
+                    "edit_panel(workspace_id, ..., ease_y_mm=...) -> adjust garment length / hem flare",
+                ],
+            })
+
+    # --- 5. DesignSpec v1 Construction Invariant Check (elastic_ratio -> seam shrink_factor) ---
+    dspec = (workspace or {}).get("design_spec") or {}
+    elastic_details = [d for d in dspec.get("construction_details", []) if d.get("elastic_ratio") and float(d["elastic_ratio"]) < 0.95]
+    if elastic_details:
+        has_shrink_seam = any(float(s.get("shrink_factor", 1.0)) < 0.95 for s in (workspace.get("seams") or {}).values())
+        if not has_shrink_seam:
+            blame_scores["seaming"] += 0.75
+            findings.append({
+                "blame": "seaming",
+                "severity": "medium",
+                "confidence": 0.75,
+                "symptom": f"DesignSpec v1 requires elastic shrinkage ({[d['detail_id'] for d in elastic_details]}), but no seam sets shrink_factor < 1.0.",
+                "why_not_other": "Without seam shrink_factor matching DesignSpec elastic_ratio, Blender Cloth will drape a flat seam instead of ruching/smocking.",
+                "recommended_tools": [
+                    "add_seam(..., shrink_factor=detail['elastic_ratio']) -> enable native Blender Cloth elastic shrinkage",
                 ],
             })
 

@@ -199,12 +199,14 @@ def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def create_principled_material(name, base_color, roughness=0.7):
+def create_principled_material(name, base_color, roughness=0.7, sheen=0.0):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     bsdf.inputs["Base Color"].default_value = base_color
     bsdf.inputs["Roughness"].default_value = roughness
+    if sheen > 0.0 and "Sheen Weight" in bsdf.inputs:
+        bsdf.inputs["Sheen Weight"].default_value = float(sheen)
     return mat
 
 
@@ -288,13 +290,14 @@ def _measure_avatar_body_cm(coords, landmarks):
 
     sh_m = slice_mask(landmarks["shoulder_z"], band=0.025, max_abs_x=0.30)
     sh_w = round(float(coords[sh_m, 0].max() - coords[sh_m, 0].min()) * 100.0, 2) if np.any(sh_m) else 0.0
+    bust_x_lim = min(0.21, max(0.145, 0.42 * (sh_w / 100.0))) if sh_w > 10.0 else 0.19
 
     return {
         "height_cm": round(h_m * 100.0, 2),
         "neck_cm": circ_cm(landmarks["neck_z"], band=0.018, max_abs_x=0.12),
         "shoulder_width_cm": sh_w,
-        "bust_cm": circ_cm(landmarks["chest_z"], band=0.022, max_abs_x=0.21),
-        "under_bust_cm": circ_cm(landmarks["chest_z"] - 0.075, band=0.022, max_abs_x=0.20),
+        "bust_cm": circ_cm(landmarks["chest_z"], band=0.022, max_abs_x=bust_x_lim),
+        "under_bust_cm": circ_cm(landmarks["chest_z"] - 0.075, band=0.022, max_abs_x=min(0.20, bust_x_lim)),
         "waist_cm": circ_cm(landmarks["waist_z"], band=0.022, max_abs_x=0.21),
         "hip_cm": circ_cm(landmarks["hip_z"], band=0.025, max_abs_x=0.26),
     }
@@ -546,8 +549,12 @@ def create_avatar(avatar_spec):
     return obj, landmarks, measured_cm
 
 
-def _build_panel_mesh_in_bmesh(bm, panel_spec):
-    """Build one 2D panel grid, record flat rest coords, and apply 3D arrangement transform."""
+def _build_panel_mesh_in_bmesh(bm, panel_spec, mat_index=0):
+    """Build one 2D panel grid, record flat rest coords, and apply 3D arrangement transform.
+
+    Supports both Euler `location_m`/`rotation_deg` and gimbal-free orthonormal limb wrapping
+    via `wrap_cylinder.axis_from_to: [start_xyz, end_xyz]` + `seam_dir`.
+    """
     pts = np.asarray(panel_spec["points_mm"], dtype=np.float64) / 1000.0
     nx = int(panel_spec.get("grid_x", 22))
     nz = int(panel_spec.get("grid_z", 26))
@@ -577,6 +584,23 @@ def _build_panel_mesh_in_bmesh(bm, panel_spec):
     rot_mat = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ").to_matrix().to_4x4()
     wrap = arr.get("wrap_cylinder")
 
+    # Precompute orthonormal limb frame when wrap_cylinder.axis_from_to is supplied
+    limb_frame = None
+    if wrap and wrap.get("axis_from_to") and len(wrap["axis_from_to"]) == 2:
+        p_start = Vector(wrap["axis_from_to"][0])
+        p_end = Vector(wrap["axis_from_to"][1])
+        w_vec = p_end - p_start
+        if w_vec.length > 1e-4:
+            w_hat = w_vec.normalized()
+            seam_hint = Vector(wrap.get("seam_dir", [0.0, 0.0, -1.0]))
+            u_proj = seam_hint - w_hat * seam_hint.dot(w_hat)
+            if u_proj.length < 1e-4:
+                alt = Vector((0.0, -1.0, 0.0))
+                u_proj = alt - w_hat * alt.dot(w_hat)
+            u_hat = u_proj.normalized()
+            v_hat = w_hat.cross(u_hat).normalized()
+            limb_frame = (p_start, w_hat, u_hat, v_hat, float(wrap.get("radius_m", 0.055)))
+
     grid = []
     rest_local = []
 
@@ -588,11 +612,14 @@ def _build_panel_mesh_in_bmesh(bm, panel_spec):
         for ix in range(nx + 1):
             tx = ix / nx
             x_local = x_l + tx * (x_r - x_l)
-            # True flat 2D rest coordinates (stored in XZ plane)
             rest_pt = np.array([x_local, 0.0, z_local - z_min], dtype=np.float64)
 
-            # 3D initial arranged coordinate
-            if wrap and float(wrap.get("radius_m", 0.0)) > 0.01:
+            if limb_frame is not None:
+                p_start, w_hat, u_hat, v_hat, R = limb_frame
+                theta = x_local / max(R, 0.01)
+                # Outer sleeve center (theta=0) faces -u_hat; seam edges (theta=+-pi) meet at +u_hat
+                p_world = p_start + w_hat * (z_local - z_min) + (-u_hat) * (R * math.cos(theta)) + v_hat * (R * math.sin(theta))
+            elif wrap and float(wrap.get("radius_m", 0.0)) > 0.01:
                 R = float(wrap["radius_m"])
                 axis = wrap.get("axis", "z")
                 theta = x_local / R
@@ -600,10 +627,11 @@ def _build_panel_mesh_in_bmesh(bm, panel_spec):
                     p3 = Vector((z_local - z_min, R * math.sin(theta), R * math.cos(theta)))
                 else:
                     p3 = Vector((R * math.sin(theta), R * math.cos(theta), z_local - z_min))
+                p_world = (rot_mat @ p3) + loc
             else:
                 p3 = Vector((x_local, 0.0, z_local - z_min))
+                p_world = (rot_mat @ p3) + loc
 
-            p_world = (rot_mat @ p3) + loc
             v = bm.verts.new((p_world.x, p_world.y, p_world.z))
             row.append(v)
             rest_local.append(rest_pt)
@@ -612,10 +640,8 @@ def _build_panel_mesh_in_bmesh(bm, panel_spec):
     for iz in range(nz):
         for ix in range(nx):
             v0, v1, v2, v3 = grid[iz][ix], grid[iz][ix + 1], grid[iz + 1][ix + 1], grid[iz + 1][ix]
-            if flip_normal:
-                bm.faces.new((v0, v3, v2, v1))
-            else:
-                bm.faces.new((v0, v1, v2, v3))
+            face = bm.faces.new((v0, v3, v2, v1)) if flip_normal else bm.faces.new((v0, v1, v2, v3))
+            face.material_index = mat_index
 
     return grid, rest_local
 
@@ -644,18 +670,23 @@ def _edge_vertices(grid, edge_name, u0, u1):
 
 
 def build_garment_from_workspace(ws, fabric):
-    """Compile any multi-panel stateful workspace (panels + arrangements + agent seams) into Blender."""
+    """Compile any multi-panel stateful workspace (panels + per-panel fabrics + arrangements + elastic seams)."""
     bm = bmesh.new()
     panel_grids = {}
     rest_coords_all = []
-    panel_color = None
+    panel_materials = []
 
-    for pid, pspec in ws["panels"].items():
-        grid, rest_local = _build_panel_mesh_in_bmesh(bm, pspec)
+    for idx, (pid, pspec) in enumerate(ws["panels"].items()):
+        pfab_name = pspec.get("fabric_preset") or ws.get("fabric_preset", "cotton_jersey")
+        pfab = FABRIC_PRESETS.get(pfab_name, fabric)
+        pcolor = tuple(pspec.get("color") or pfab.get("base_color") or fabric["base_color"])
+        sheen = 0.65 if "velvet" in pfab_name else (0.25 if pfab_name in ("sateen", "silk_charmeuse") else 0.0)
+        rough = 0.72 if "velvet" in pfab_name else (0.35 if pfab_name in ("sateen", "silk_charmeuse") else 0.80)
+        panel_materials.append(create_principled_material(f"Mat_{pid}", pcolor, roughness=rough, sheen=sheen))
+
+        grid, rest_local = _build_panel_mesh_in_bmesh(bm, pspec, mat_index=idx)
         panel_grids[pid] = grid
         rest_coords_all.extend(rest_local)
-        if pspec.get("color") and panel_color is None:
-            panel_color = tuple(pspec["color"])
 
     bm.verts.index_update()
     bm.faces.index_update()
@@ -665,12 +696,23 @@ def build_garment_from_workspace(ws, fabric):
     seam_groups = {}
     max_sewing_force = 12.0
     existing_pairs = set()
+    elastic_vert_weights = {}
+    min_shrink_factor = 1.0
 
     for sid, s in ws["seams"].items():
         va_list = _edge_vertices(panel_grids[s["panel_a"]], s["edge_a"], s["range_a"][0], s["range_a"][1])
         vb_list = _edge_vertices(panel_grids[s["panel_b"]], s["edge_b"], s["range_b"][0], s["range_b"][1])
         if s.get("reverse"):
             vb_list = list(reversed(vb_list))
+
+        sf = float(s.get("shrink_factor", 1.0))
+        if sf < 0.99:
+            min_shrink_factor = min(min_shrink_factor, sf)
+            for v in va_list + vb_list:
+                elastic_vert_weights[v.index] = max(elastic_vert_weights.get(v.index, 0.0), 1.0)
+                for e in v.link_edges:
+                    ov = e.other_vert(v)
+                    elastic_vert_weights[ov.index] = max(elastic_vert_weights.get(ov.index, 0.0), 0.5)
 
         count = max(2, min(int(s.get("samples", 14)), max(len(va_list), len(vb_list))))
         pairs = []
@@ -708,8 +750,8 @@ def build_garment_from_workspace(ws, fabric):
     for poly in obj.data.polygons:
         poly.use_smooth = True
 
-    base_color = panel_color or tuple(fabric["base_color"])
-    obj.data.materials.append(create_principled_material("GarmentStudioMat", base_color, roughness=0.80))
+    for mat in panel_materials:
+        obj.data.materials.append(mat)
 
     cloth_mod = obj.modifiers.new(name="Cloth", type="CLOTH")
     cs = cloth_mod.settings
@@ -721,6 +763,13 @@ def build_garment_from_workspace(ws, fabric):
     cs.bending_stiffness = float(fabric["bending_stiffness"])
     cs.use_sewing_springs = True
     cs.sewing_force_max = max_sewing_force
+
+    if elastic_vert_weights and min_shrink_factor < 0.99:
+        vg = obj.vertex_groups.new(name="elastic_shrink")
+        for vidx, wt in elastic_vert_weights.items():
+            vg.add([vidx], wt, "REPLACE")
+        cs.vertex_group_shrink = "elastic_shrink"
+        cs.shrink_min = round(1.0 - min_shrink_factor, 3)
 
     col = cloth_mod.collision_settings
     col.use_collision = True
@@ -1023,13 +1072,13 @@ def setup_studio(samples=20, res=512):
     scene.world = world
     world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
-    bg.inputs["Color"].default_value = (0.93, 0.94, 0.96, 1.0)
-    bg.inputs["Strength"].default_value = 0.85
+    bg.inputs["Color"].default_value = (0.72, 0.73, 0.75, 1.0)
+    bg.inputs["Strength"].default_value = 0.42
 
     for name, energy, size, loc, rot in [
-        ("KeyLight", 120.0, 1.4, (1.1, -1.3, 1.2), (55, 0, 40)),
-        ("FillLight", 60.0, 1.8, (-1.2, -1.0, 0.9), (65, 0, -50)),
-        ("RimLight", 80.0, 1.2, (0.0, 1.4, 1.1), (-55, 0, 0)),
+        ("KeyLight", 78.0, 1.4, (1.1, -1.3, 1.2), (55, 0, 40)),
+        ("FillLight", 36.0, 1.8, (-1.2, -1.0, 0.9), (65, 0, -50)),
+        ("RimLight", 48.0, 1.2, (0.0, 1.4, 1.1), (-55, 0, 0)),
     ]:
         ldata = bpy.data.lights.new(name, type="AREA")
         ldata.energy = energy
@@ -1129,7 +1178,7 @@ def main():
     obj_path = os.path.join(args.out, "garment_draped.obj")
     bpy.ops.wm.obj_export(filepath=obj_path, export_selected_objects=True)
 
-    studio_mat = garment_obj.data.materials[0]
+    studio_mats = list(garment_obj.data.materials)
     mat_strain = create_vcol_emission_material("MatStrain", "col_strain")
     mat_stress = create_vcol_emission_material("MatStress", "col_stress")
     mat_pressure = create_vcol_emission_material("MatPressure", "col_pressure")
@@ -1157,7 +1206,8 @@ def main():
     cam_dist = max(1.25, g_span * 2.15)
 
     frozen_obj.data.materials.clear()
-    frozen_obj.data.materials.append(studio_mat)
+    for m in studio_mats:
+        frozen_obj.data.materials.append(m)
     for view_name, cam_pos in [
         ("render_front", (g_center[0], g_center[1] - cam_dist, g_center[2] + 0.03)),
         ("render_34", (g_center[0] + cam_dist * 0.68, g_center[1] - cam_dist * 0.78, g_center[2] + 0.09)),
@@ -1171,6 +1221,8 @@ def main():
 
     scene.cycles.samples = 4
     aim_camera(cam, (g_center[0], g_center[1] - cam_dist, g_center[2] + 0.03), target=g_center)
+    for poly in frozen_obj.data.polygons:
+        poly.material_index = 0
     for map_key, mat in [
         ("map_strain", mat_strain),
         ("map_stress", mat_stress),

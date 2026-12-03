@@ -92,6 +92,7 @@ class WorkspaceStore:
         flip_normal=False,
         arrangement=None,
         color=None,
+        fabric_preset=None,
     ):
         ws = self.load(workspace_id)
         if points_mm is None:
@@ -120,6 +121,7 @@ class WorkspaceStore:
             "flip_normal": bool(flip_normal),
             "arrangement": arr,
             "color": color,
+            "fabric_preset": fabric_preset,
         }
         ws["panels"][panel_id] = panel
         self.save(ws)
@@ -163,6 +165,7 @@ class WorkspaceStore:
         grid_z=None,
         flip_normal=None,
         color=None,
+        fabric_preset=None,
     ):
         ws = self.load(workspace_id)
         if panel_id not in ws["panels"]:
@@ -200,6 +203,8 @@ class WorkspaceStore:
             panel["flip_normal"] = bool(flip_normal)
         if color is not None:
             panel["color"] = color
+        if fabric_preset is not None:
+            panel["fabric_preset"] = fabric_preset
 
         self.save(ws)
         return panel
@@ -245,6 +250,7 @@ class WorkspaceStore:
         reverse=False,
         samples=14,
         sewing_force_max=14.0,
+        shrink_factor=1.0,
     ):
         ws = self.load(workspace_id)
         for pid in (panel_a, panel_b):
@@ -256,6 +262,7 @@ class WorkspaceStore:
 
         ra = [float(range_a[0]), float(range_a[1])] if range_a else [0.0, 1.0]
         rb = [float(range_b[0]), float(range_b[1])] if range_b else [0.0, 1.0]
+        sf = max(0.35, min(1.20, float(shrink_factor)))
         seam = {
             "seam_id": seam_id,
             "panel_a": panel_a,
@@ -267,6 +274,7 @@ class WorkspaceStore:
             "reverse": bool(reverse),
             "samples": max(2, int(samples)),
             "sewing_force_max": float(sewing_force_max),
+            "shrink_factor": round(sf, 3),
         }
         ws["seams"][seam_id] = seam
         self.save(ws)
@@ -331,8 +339,28 @@ class WorkspaceStore:
             "torso_front_left": {"location_m": [round(-0.005 * sx, 4), round(-0.130 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Left front bodice panel (for split/V-neck/button fronts)"},
             "torso_front_right": {"location_m": [round(0.005 * sx, 4), round(-0.130 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Right front bodice panel"},
             "torso_back": {"location_m": [0.0, round(0.132 * sy, 4), round(z0 + 0.11 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": None, "description": "Centered back bodice panel"},
-            "left_arm_sleeve": {"location_m": [round(-0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, 90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around left arm with underarm seam facing inward (+X)"},
-            "right_arm_sleeve": {"location_m": [round(0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, -90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around right arm with underarm seam facing inward (-X)"},
+            "left_arm_sleeve": {"location_m": [round(-0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, 90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Vertical cylindrical wrap around left arm"},
+            "right_arm_sleeve": {"location_m": [round(0.238 * sx, 4), 0.0, round(z0 + 0.03 * sz, 4)], "rotation_deg": [0.0, 0.0, -90.0], "wrap_cylinder": {"radius_m": round(0.052 * sx, 4), "axis": "z"}, "description": "Vertical cylindrical wrap around right arm"},
+            "left_arm_apose_sleeve": {
+                "location_m": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "wrap_cylinder": {
+                    "radius_m": round(0.058 * sx, 4),
+                    "axis_from_to": [[round(-0.45 * sx, 4), -0.02, round(z0 + 0.22 * sz, 4)], [round(-0.18 * sx, 4), -0.02, round(z0 + 0.58 * sz, 4)]],
+                    "seam_dir": [0.0, 0.0, -1.0],
+                },
+                "description": "Orthonormal limb wrap along A-pose left arm (wrist -> shoulder) with underarm seam facing downward/inward",
+            },
+            "right_arm_apose_sleeve": {
+                "location_m": [0.0, 0.0, 0.0],
+                "rotation_deg": [0.0, 0.0, 0.0],
+                "wrap_cylinder": {
+                    "radius_m": round(0.058 * sx, 4),
+                    "axis_from_to": [[round(0.45 * sx, 4), -0.02, round(z0 + 0.22 * sz, 4)], [round(0.18 * sx, 4), -0.02, round(z0 + 0.58 * sz, 4)]],
+                    "seam_dir": [0.0, 0.0, -1.0],
+                },
+                "description": "Orthonormal limb wrap along A-pose right arm (wrist -> shoulder) with underarm seam facing downward/inward",
+            },
             "neck_collar": {"location_m": [0.0, round(-0.072 * sy, 4), round(z0 + 0.67 * sz, 4)], "rotation_deg": [0.0, 0.0, 0.0], "wrap_cylinder": {"radius_m": round(0.072 * sx, 4), "axis": "z"}, "description": "Cylindrical wrap around neck base"},
         }
         return {"workspace_id": workspace_id, "arrange_points": points}
@@ -376,5 +404,22 @@ class WorkspaceStore:
     def record_run(self, workspace_id, run_summary):
         ws = self.load(workspace_id)
         ws["runs"].append(run_summary)
+        self.save(ws)
+        return ws
+
+    def attach_design_spec(self, workspace_id, spec, spec_path=None):
+        ws = self.load(workspace_id)
+        ws["design_spec_path"] = spec_path
+        ws["design_spec"] = {
+            "name": spec.get("name"),
+            "schema_version": spec.get("schema_version"),
+            "size_preset": spec.get("size_preset"),
+            "fit_intent": spec.get("fit_intent"),
+            "reference_image_path": spec.get("reference_image_path"),
+            "silhouette": spec.get("silhouette"),
+            "derived_dimensions": spec.get("derived_dimensions"),
+            "panel_count": len(spec.get("panels") or []),
+            "seam_count": len(spec.get("seams") or []),
+        }
         self.save(ws)
         return ws

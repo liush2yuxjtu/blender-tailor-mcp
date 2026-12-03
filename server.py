@@ -24,6 +24,13 @@ from urllib.parse import urlparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 from blame import diagnose_5way_blame
+from design_spec import (
+    DESIGN_SPEC_MCP_TOOLS,
+    analyze_design_image,
+    create_design_spec,
+    load_and_compile_design_spec,
+    validate_design_spec,
+)
 from pattern_export import export_production_pattern
 from pattern_io import load_pattern_file
 from workspace import WorkspaceStore
@@ -31,7 +38,7 @@ from workspace import WorkspaceStore
 
 SERVER_INFO = {
     "name": "blender-tailor-mcp",
-    "version": "0.7.0",
+    "version": "0.9.0",
 }
 FABRIC_ENUM = [
     "cotton_jersey", "woven_cotton", "silk_charmeuse", "denim",
@@ -95,8 +102,9 @@ TOOLS = [
                 "grid_x": {"type": "integer", "default": 22},
                 "grid_z": {"type": "integer", "default": 26},
                 "flip_normal": {"type": "boolean", "default": False},
-                "arrangement": {"type": "object", "description": "{location_m:[x,y,z], rotation_deg:[rx,ry,rz], wrap_cylinder:{radius_m,axis}}"},
-                "color": {"type": "array", "description": "Optional RGBA [r,g,b,a] in 0..1."},
+                "arrangement": {"type": "object", "description": "{location_m:[x,y,z], rotation_deg:[rx,ry,rz], wrap_cylinder:{radius_m,axis,axis_from_to,seam_dir}}"},
+                "color": {"type": "array", "description": "Optional linear RGBA [r,g,b,a] in 0..1 (e.g. DesignSpec blender_rgba_linear)."},
+                "fabric_preset": {"type": "string", "enum": FABRIC_ENUM, "description": "Optional per-panel fabric preset override (e.g. floral_lace trim on stretch_velvet bodice)."},
             },
             "required": ["workspace_id", "panel_id"],
         },
@@ -132,6 +140,7 @@ TOOLS = [
                 "grid_z": {"type": "integer"},
                 "flip_normal": {"type": "boolean"},
                 "color": {"type": "array"},
+                "fabric_preset": {"type": "string", "enum": FABRIC_ENUM},
             },
             "required": ["workspace_id", "panel_id"],
         },
@@ -180,6 +189,7 @@ TOOLS = [
                 "reverse": {"type": "boolean", "default": False},
                 "samples": {"type": "integer", "default": 14},
                 "sewing_force_max": {"type": "number", "default": 14.0},
+                "shrink_factor": {"type": "number", "default": 1.0, "description": "Elastic shrinkage ratio (0.35..1.0, e.g. 0.65 from DesignSpec elastic_ratio) for ruching/smocking."},
             },
             "required": ["workspace_id", "seam_id", "panel_a", "edge_a", "panel_b", "edge_b"],
         },
@@ -326,7 +336,7 @@ TOOLS = [
             "required": ["workspace_id"],
         },
     },
-]
+] + DESIGN_SPEC_MCP_TOOLS
 
 
 def get_blender_version(blender_bin):
@@ -446,7 +456,11 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 data = {
                     "server": SERVER_INFO,
                     "blender_version": get_blender_version(blender_bin),
-                    "workflow": "create_workspace -> add_panel/import_pattern_panels -> list_arrange_points -> arrange_panel_to_point -> add_seam -> get_seam_lengths -> simulate_and_verify -> edit_panel/arrange_panel -> simulate_and_verify",
+                    "workflow": (
+                        "analyze_design_image -> create_design_spec -> compile_design_spec -> create_workspace "
+                        "-> add_panel/import_pattern_panels -> list_arrange_points -> arrange_panel_to_point "
+                        "-> add_seam -> get_seam_lengths -> simulate_and_verify -> compare_with_design_image -> diagnose_and_blame"
+                    ),
                     "avatar_formats": ["procedural", "glb", "gltf", "obj", "fbx"],
                     "fabric_presets": FABRIC_ENUM,
                     "tools": [t["name"] for t in TOOLS],
@@ -481,6 +495,7 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                     flip_normal=a.get("flip_normal", False),
                     arrangement=a.get("arrangement"),
                     color=a.get("color"),
+                    fabric_preset=a.get("fabric_preset"),
                 )
             elif name == "import_pattern_panels":
                 data = store.import_pattern_panels(
@@ -502,6 +517,7 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                     grid_z=a.get("grid_z"),
                     flip_normal=a.get("flip_normal"),
                     color=a.get("color"),
+                    fabric_preset=a.get("fabric_preset"),
                 )
             elif name == "remove_panel":
                 data = store.remove_panel(a["workspace_id"], a["panel_id"])
@@ -526,6 +542,7 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                     reverse=a.get("reverse", False),
                     samples=a.get("samples", 14),
                     sewing_force_max=a.get("sewing_force_max", 14.0),
+                    shrink_factor=a.get("shrink_factor", 1.0),
                 )
             elif name == "remove_seam":
                 data = store.remove_seam(a["workspace_id"], a["seam_id"])
@@ -574,6 +591,47 @@ def handle_mcp_request(req, store, blender_bin, base_url=None):
                 data = diagnose_5way_blame(ws, rep, seam_lengths=seam_lens, design_comparison=cmp_data)
                 data["workspace_id"] = ws_id
                 data["run_id"] = run_id
+            elif name == "analyze_design_image":
+                data = analyze_design_image(
+                    image_path=a["image_path"],
+                    size_preset=a.get("size_preset", "M"),
+                    garment_category=a.get("garment_category", "blouse"),
+                )
+            elif name == "create_design_spec":
+                ws_id = a.get("workspace_id")
+                out_path = a.get("output_path")
+                if not out_path and ws_id:
+                    out_path = os.path.join(store.work_dir, os.path.basename(str(ws_id)), "design_spec.json")
+                data = create_design_spec(a["spec"], output_path=out_path)
+                if ws_id:
+                    spec_file = (data.get("saved_files") or {}).get("design_spec_json")
+                    store.attach_design_spec(ws_id, data["spec"], spec_path=spec_file)
+                    data["attached_workspace_id"] = ws_id
+            elif name == "validate_design_spec":
+                target = a.get("spec_path") if a.get("spec_path") else a.get("spec")
+                if target is None:
+                    raise ValueError("Provide either 'spec_path' or 'spec'.")
+                data = validate_design_spec(target)
+            elif name == "compile_design_spec":
+                target = a.get("spec_path") if a.get("spec_path") else a.get("spec")
+                if target is None:
+                    raise ValueError("Provide either 'spec_path' or 'spec'.")
+                data = load_and_compile_design_spec(target)
+                ws_id = a.get("workspace_id")
+                if ws_id and a.get("apply_to_workspace"):
+                    bp = data["blender_tailor_plan"]
+                    store.set_avatar_measurements(
+                        workspace_id=ws_id,
+                        size_preset=bp["set_avatar_measurements"]["size_preset"],
+                        measurements_cm=bp["set_avatar_measurements"]["measurements_cm"],
+                    )
+                    store.set_fabric(
+                        workspace_id=ws_id,
+                        fabric_preset=bp["create_workspace"]["fabric_preset"],
+                    )
+                    spec_obj = validate_design_spec(target)["spec"]
+                    store.attach_design_spec(ws_id, spec_obj, spec_path=a.get("spec_path"))
+                    data["applied_to_workspace_id"] = ws_id
             elif name == "export_production_pattern":
                 ws_id = os.path.basename(str(a["workspace_id"]))
                 ws = store.load(ws_id)
